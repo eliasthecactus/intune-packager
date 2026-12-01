@@ -35,8 +35,16 @@
 
     <!-- New job -->
     <section id="new-job" class="card" hidden>
-      <h1>Package an app for Intune</h1>
-      <p class="muted">Upload installers, scripts or whole folders, describe what you need, or both. The AI analyses
+      <div class="mode-switch" role="radiogroup" aria-label="What to create">
+        <button type="button" role="radio" data-mode="app" aria-checked="true">Win32 app</button>
+        <button type="button" role="radio" data-mode="remediation" aria-checked="false">Remediation</button>
+      </div>
+      <h1 id="job-title">Package an app for Intune</h1>
+      <p id="job-intro-remediation" class="muted" hidden>Describe what should be checked on the devices and how it should
+        be fixed. The AI writes a <code>detect.ps1</code> and a <code>remediate.ps1</code> for Intune Remediations, with
+        the portal settings, a suggested schedule and documentation. Existing scripts, logs or <code>.reg</code> exports
+        can be added as reference.</p>
+      <p id="job-intro-app" class="muted">Upload installers, scripts or whole folders, describe what you need, or both. The AI analyses
         the files, researches silent parameters and returns a ready-to-upload <code>.intunewin</code> with commands,
         detection rules, logo and documentation.</p>
 
@@ -44,7 +52,7 @@
         <div id="dropzone" class="dropzone" tabindex="0">
           <svg viewBox="0 0 24 24" width="36" height="36" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <p><strong>Drop files or folders here</strong></p>
-          <p class="muted small">EXE, MSI, MSIX, ZIP, scripts, config files … (optional)</p>
+          <p id="drop-hint" class="muted small">EXE, MSI, MSIX, ZIP, scripts, config files … (optional)</p>
           <div class="row">
             <button type="button" id="pick-files" class="secondary">Choose files</button>
             <button type="button" id="pick-folder" class="secondary">Choose folder</button>
@@ -61,7 +69,7 @@
           <ul id="file-list" class="file-list"></ul>
         </div>
 
-        <label for="description" class="label">What do you need? <span class="muted">(optional if you upload files)</span></label>
+        <label for="description" class="label">What do you need? <span id="desc-optional" class="muted">(optional if you upload files)</span></label>
         <textarea id="description" rows="5" placeholder="e.g. &quot;Install for all users, no desktop shortcut, server address is app.example.com&quot;&#10;or just a product name: &quot;Google Chrome Enterprise x64&quot;&#10;or extra parameters, license values, how detection should work …"></textarea>
 
         <div class="row between wrap">
@@ -99,6 +107,7 @@
         <button id="restart" class="secondary">Package another app</button>
       </div>
       <p id="usage" class="muted small"></p>
+      <div id="scripts" class="quick scripts" hidden></div>
       <details open>
         <summary>Full documentation (README.md)</summary>
         <article id="readme" class="markdown"></article>

@@ -13,6 +13,7 @@ from .agent import PackagingAgent, Workspace
 from .config import settings
 from .llm import LLMError
 from .output import build_deliverable
+from .remediation import RemediationAgent, build_remediation_deliverable
 
 log = logging.getLogger(__name__)
 
@@ -22,6 +23,7 @@ class Job:
     id: str
     dir: Path
     description: str
+    mode: str = "app"  # app | remediation
     created: float = field(default_factory=time.time)
     status: str = "queued"  # queued | running | done | failed
     events: list[dict] = field(default_factory=list)
@@ -38,6 +40,7 @@ class Job:
     def public(self, since: int = 0) -> dict:
         data = {
             "id": self.id,
+            "mode": self.mode,
             "status": self.status,
             "events": self.events[since:],
             "next": len(self.events),
@@ -58,9 +61,9 @@ class JobManager:
         self.root.mkdir(parents=True, exist_ok=True)
         self._tasks: set[asyncio.Task] = set()
 
-    def new_job(self, description: str) -> Job:
+    def new_job(self, description: str, mode: str = "app") -> Job:
         job_id = uuid.uuid4().hex
-        job = Job(id=job_id, dir=self.root / job_id, description=description)
+        job = Job(id=job_id, dir=self.root / job_id, description=description, mode=mode)
         Workspace(job.dir)  # creates folders
         self.jobs[job_id] = job
         return job
@@ -76,18 +79,24 @@ class JobManager:
         async with self.sem:
             job.status = "running"
             ws = Workspace(job.dir)
-            agent = PackagingAgent(ws, job.emit, settings.agent_max_steps)
+            remediation = job.mode == "remediation"
+            agent = (RemediationAgent if remediation else PackagingAgent)(ws, job.emit, settings.agent_max_steps)
             try:
                 files = await agent.prepare()
                 result = await agent.run(job.description, files)
-                agent.fallback_logo()
-                job.emit("step", "Building package and documentation")
-                zip_path, ui = await asyncio.to_thread(build_deliverable, result, ws.source, ws.output, ws.logo, job.id)
+                if remediation:
+                    job.emit("step", "Building scripts and documentation")
+                    zip_path, ui = await asyncio.to_thread(build_remediation_deliverable, result, ws.output)
+                else:
+                    agent.fallback_logo()
+                    job.emit("step", "Building package and documentation")
+                    zip_path, ui = await asyncio.to_thread(build_deliverable, result, ws.source, ws.output, ws.logo, job.id)
+                    job.logo_path = ws.output / "logo.png" if ws.logo else None
                 job.zip_path = zip_path
-                job.logo_path = ws.output / "logo.png" if ws.logo else None
                 job.ui = ui
                 job.status = "done"
-                job.emit("done", "Package ready" if ui["feasible"] else "Finished - see explanation")
+                ready = "Scripts ready" if remediation else "Package ready"
+                job.emit("done", ready if ui["feasible"] else "Finished - see explanation")
             except LLMError as exc:
                 job.status, job.error = "failed", str(exc)
                 job.emit("error", str(exc))

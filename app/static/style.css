@@ -146,7 +146,7 @@ button, a.button {
 .status.no { background: var(--warn-soft); color: var(--warn); }
 
 .quick { display: grid; gap: 10px; margin-bottom: 18px; }
-.quick .item { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+.quick .item { min-width: 0; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
 .quick .k { font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: 4px; display: flex; justify-content: space-between; }
 .quick .v { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .86rem; overflow-wrap: anywhere; white-space: pre-wrap; }
 .quick .copy { font-size: .78rem; }
@@ -162,6 +162,15 @@ summary { cursor: pointer; font-weight: 600; }
 .markdown code { background: var(--code-bg); padding: 1px 5px; border-radius: 5px; }
 .markdown blockquote { margin: 0; padding: 8px 14px; border-left: 3px solid var(--warn); background: var(--warn-soft); border-radius: 0 8px 8px 0; }
 .markdown ul { padding-left: 1.3em; }
+
+.mode-switch {
+  display: inline-flex; padding: 3px; margin-bottom: 16px; border: 1px solid var(--border);
+  border-radius: 999px; background: var(--bg);
+}
+.mode-switch button { border-radius: 999px; padding: 6px 16px; background: none; color: var(--muted); font-size: .9rem; }
+.mode-switch button[aria-checked="true"] { background: var(--card); color: var(--text); font-weight: 600; box-shadow: var(--shadow); border-color: var(--border); }
+.quick.scripts { margin-top: 6px; }
+.quick .v.code { max-height: 340px; overflow: auto; white-space: pre; overflow-wrap: normal; background: var(--code-bg); border-radius: 8px; padding: 10px 12px; }
 
 .brand span { white-space: nowrap; }
 @media (max-width: 600px) {

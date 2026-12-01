@@ -13,6 +13,49 @@ let files = []; // {file, path}
 let pollTimer = null;
 let eventCount = 0;
 let allEvents = [];
+let mode = store.get("mode") === "remediation" ? "remediation" : "app";
+
+const MODES = {
+  app: {
+    title: "Package an app for Intune",
+    hint: "EXE, MSI, MSIX, ZIP, scripts, config files … (optional)",
+    placeholder: 'e.g. "Install for all users, no desktop shortcut, server address is app.example.com"\nor just a product name: "Google Chrome Enterprise x64"\nor extra parameters, license values, how detection should work …',
+    submit: "Create package",
+    again: "Package another app",
+    empty: "Upload files or describe what you need (or both).",
+  },
+  remediation: {
+    title: "Create an Intune Remediation",
+    hint: "Existing scripts, logs, .reg exports … (optional)",
+    placeholder: 'e.g. "Check that OneDrive Known Folder Move is enabled and turn it on if not"\nor "Clear the Teams cache when it is larger than 1 GB"\nor "Detect devices where BitLocker recovery keys are not backed up to Entra ID and back them up"',
+    submit: "Create scripts",
+    again: "Create another remediation",
+    empty: "Describe what the remediation should check and fix.",
+  },
+};
+
+function setMode(m) {
+  mode = m;
+  store.set("mode", m);
+  const t = MODES[m];
+  document.querySelectorAll(".mode-switch [data-mode]").forEach((b) => b.setAttribute("aria-checked", String(b.dataset.mode === m)));
+  $("job-title").textContent = t.title;
+  $("job-intro-app").hidden = m !== "app";
+  $("job-intro-remediation").hidden = m !== "remediation";
+  $("drop-hint").textContent = t.hint;
+  $("description").placeholder = t.placeholder;
+  $("desc-optional").hidden = m !== "app";
+  $("submit").textContent = t.submit;
+  $("form-error").hidden = true;
+}
+document.querySelectorAll(".mode-switch [data-mode]").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
+document.querySelector(".mode-switch").addEventListener("keydown", (e) => {
+  if (!["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+  e.preventDefault();
+  setMode(mode === "app" ? "remediation" : "app");
+  document.querySelector(`.mode-switch [data-mode="${mode}"]`).focus();
+});
+setMode(mode);
 
 function show(id) {
   sections.forEach((s) => { $(s).hidden = s !== id; });
@@ -149,12 +192,13 @@ $("job-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const description = $("description").value.trim();
   $("form-error").hidden = true;
-  if (!description && !files.length) {
-    $("form-error").textContent = "Upload files or describe what you need (or both).";
+  if (!description && (mode === "remediation" || !files.length)) {
+    $("form-error").textContent = MODES[mode].empty;
     $("form-error").hidden = false;
     return;
   }
   const fd = new FormData();
+  fd.append("mode", mode);
   fd.append("description", description);
   fd.append("paths", JSON.stringify(files.map((f) => f.path)));
   files.forEach((f) => fd.append("files", f.file, f.file.name));
@@ -239,10 +283,10 @@ function copyButton(text) {
   return b;
 }
 
-function quickItem(label, value) {
+function quickItem(label, value, code = false) {
   const div = document.createElement("div");
   div.className = "item";
-  div.innerHTML = `<div class="k"><span>${esc(label)}</span></div><div class="v">${esc(value)}</div>`;
+  div.innerHTML = `<div class="k"><span>${esc(label)}</span></div><div class="v${code ? " code" : ""}">${esc(value)}</div>`;
   div.querySelector(".k").appendChild(copyButton(value));
   return div;
 }
@@ -260,6 +304,9 @@ function detectionText(rule) {
 function renderResult(jobId, data) {
   store.del("jobId");
   const ui = data.result;
+  if (ui.mode === "remediation") { renderRemediation(jobId, data); return; }
+  $("restart").textContent = MODES.app.again;
+  $("scripts").hidden = true;
   const r = ui.result || {};
   const app = r.app || {};
   $("result-title").textContent = app.name || "Result";
@@ -277,6 +324,42 @@ function renderResult(jobId, data) {
     quick.appendChild(quickItem("Uninstall command", r.uninstall_command || ""));
     (r.detection_rules || []).forEach((rule, i) => quick.appendChild(quickItem(`Detection rule ${i + 1}`, detectionText(rule))));
   }
+  finishResult(jobId, data, ui);
+}
+
+function renderRemediation(jobId, data) {
+  const ui = data.result;
+  const r = ui.result || {};
+  $("result-title").textContent = r.name || "Remediation";
+  $("result-sub").textContent = ["Intune Remediation", r.publisher].filter(Boolean).join(" · ");
+  const st = $("result-status");
+  st.textContent = ui.feasible ? "Ready to upload" : "Not possible as a remediation";
+  st.className = `status ${ui.feasible ? "ok" : "no"}`;
+  $("result-logo").hidden = true;
+  $("restart").textContent = MODES.remediation.again;
+
+  const quick = $("quick");
+  quick.innerHTML = "";
+  const scripts = $("scripts");
+  scripts.innerHTML = "";
+  scripts.hidden = !ui.feasible;
+  if (ui.feasible) {
+    const yn = (v) => (v ? "Yes" : "No");
+    quick.appendChild(quickItem("Name", r.name || ""));
+    if (r.description) quick.appendChild(quickItem("Description", r.description));
+    quick.appendChild(quickItem("Settings",
+      `Run this script using the logged-on credentials: ${yn(r.run_as_logged_on_user)}\n` +
+      `Enforce script signature check: ${yn(r.enforce_signature_check)}\n` +
+      `Run script in 64-bit PowerShell: ${yn(r.run_in_64bit)}`));
+    if (ui.schedule) quick.appendChild(quickItem("Schedule (suggestion)", ui.schedule));
+    const sc = ui.scripts || {};
+    scripts.appendChild(quickItem("detect.ps1", sc["detect.ps1"] || "", true));
+    if (sc["remediate.ps1"]) scripts.appendChild(quickItem("remediate.ps1", sc["remediate.ps1"], true));
+  }
+  finishResult(jobId, data, ui);
+}
+
+function finishResult(jobId, data, ui) {
   $("download").href = `/api/jobs/${jobId}/download`;
   $("download").setAttribute("download", ui.zip_name);
   const u = data.usage;
@@ -301,6 +384,7 @@ function restart() {
   files = [];
   renderFiles();
   $("description").value = "";
+  setMode(mode);
   show("new-job");
 }
 $("restart").addEventListener("click", restart);
