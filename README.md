@@ -185,6 +185,12 @@ Jobs are kept in memory, so a restart forgets running and finished jobs.
   generated scripts before you deploy them.**
 - Every result is AI-generated. Test it on a pilot device before deploying broadly.
 
+## Roadmap
+
+- **VM test worker**: install every generated package in a disposable Windows VM (QEMU/KVM on Debian), check
+  detection, uninstall and report back to the agent, so results are tested before they reach a pilot device.
+  See the [concept and roadmap](docs/vm-test-worker.md).
+
 ## License
 
 [MIT](LICENSE)
