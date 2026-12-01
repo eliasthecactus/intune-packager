@@ -16,6 +16,23 @@ returns a zip with:
 
 If a silent deployment isn't possible, the app says so, explains why and lists what would be needed.
 
+### Remediation mode
+
+Switch the toggle on the start page to **Remediation** to create an
+[Intune Remediation](https://learn.microsoft.com/en-us/intune/device-management/tools/deploy-remediations) instead.
+Describe what should be checked and fixed (optionally add existing scripts, logs or `.reg` exports as reference)
+and you get a zip with:
+
+- `detect.ps1`: exits 1 when the issue is found, 0 otherwise, with one short status line for the Intune report
+- `remediate.ps1`: fixes it and exits 0 or non-zero (left out for detection-only packages)
+- `README.md` with the portal fields (run as logged-on user, signature check, 64-bit PowerShell), a suggested
+  schedule, how it works, test steps, warnings and license prerequisites
+- `remediation.json` with the same data in machine-readable form
+
+The result is checked before it's accepted: correct exit codes, no reboot commands, no `Read-Host` or other
+prompts, and no placeholders. Scripts are saved as CRLF UTF-8 without BOM, unless they contain non-ASCII
+characters and no signature check is enforced (Windows PowerShell 5.1 needs the BOM in that case).
+
 ## Quick start (Docker)
 
 A prebuilt image for amd64 and arm64 is published to `ghcr.io/eliasthecactus/intune-packager`. Pick one of the

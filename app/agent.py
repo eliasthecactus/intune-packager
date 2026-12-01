@@ -271,6 +271,10 @@ def _clip(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
 
 # ============================================================================ agent
 class PackagingAgent:
+    system_prompt = SYSTEM_PROMPT
+    tools = TOOLS
+    working_message = "AI is working on the package"
+
     def __init__(self, ws: Workspace, emit: Emit, max_steps: int):
         self.ws = ws
         self.emit = emit
@@ -302,7 +306,6 @@ class PackagingAgent:
 
     # ------------------------------------------------------------------- run
     async def run(self, description: str, files: list[dict]) -> dict:
-        self.session = create_session(SYSTEM_PROMPT, TOOLS)
         today = dt.date.today().isoformat()
         icons = "\n".join(f"- {self.ws.rel(p)}" for p in self.icon_candidates) or "(none found)"
         intro = (
@@ -313,8 +316,13 @@ class PackagingAgent:
             f"## Icons extracted automatically\n{icons}\n\n"
             "Work through the task with the tools, then call finish."
         )
+        return await self.loop(intro)
+
+    async def loop(self, intro: str) -> dict:
+        """Drive the LLM through tool calls until it calls an accepted `finish`."""
+        self.session = create_session(self.system_prompt, self.tools)
         self.session.add_user_message(intro)
-        self.emit("step", "AI is working on the package")
+        self.emit("step", self.working_message)
 
         nudges = 0
         rejects = 0
@@ -423,7 +431,8 @@ class PackagingAgent:
 
     # ---------------------------------------------------------------- tools
     async def dispatch(self, name: str, a: dict) -> str:
-        handler: Callable[[dict], Awaitable[str]] | None = getattr(self, f"tool_{name}", None)
+        allowed = {t["name"] for t in self.tools}
+        handler: Callable[[dict], Awaitable[str]] | None = getattr(self, f"tool_{name}", None) if name in allowed else None
         if handler is None:
             raise ToolError(f"unknown tool '{name}'")
         return await handler(a)

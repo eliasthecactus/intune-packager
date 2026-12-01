@@ -150,15 +150,20 @@ async def create_job(request: Request):
 
     form = await request.form(max_files=10000, max_fields=20000)
     description = str(form.get("description") or "")[:20000]
+    mode = "remediation" if form.get("mode") == "remediation" else "app"
     uploads = [f for f in form.getlist("files") if isinstance(f, UploadFile)]
     try:
         paths = json.loads(str(form.get("paths") or "[]"))
     except json.JSONDecodeError:
         paths = []
+    if mode == "remediation" and not description.strip():
+        await form.close()
+        raise HTTPException(400, "Describe what the remediation should check and fix")
     if not description.strip() and not uploads:
+        await form.close()
         raise HTTPException(400, "Upload files or describe what you need (or both)")
 
-    job = manager.new_job(description)
+    job = manager.new_job(description, mode)
     source = job.dir / "source"
     total = 0
     try:
