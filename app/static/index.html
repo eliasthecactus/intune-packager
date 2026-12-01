@@ -72,6 +72,13 @@
         <label for="description" class="label">What do you need? <span id="desc-optional" class="muted">(optional if you upload files)</span></label>
         <textarea id="description" rows="5" placeholder="e.g. &quot;Install for all users, no desktop shortcut, server address is app.example.com&quot;&#10;or just a product name: &quot;Google Chrome Enterprise x64&quot;&#10;or extra parameters, license values, how detection should work …"></textarea>
 
+        <label id="bundle-wrap" class="check">
+          <input type="checkbox" id="bundle-deps">
+          <span><strong>Bundle prerequisites into the package</strong><br>
+            <span class="muted small">Off by default: required runtimes (VC++, .NET, Java, WebView2 …) are listed as
+              separate Intune dependencies instead of being packed into this app.</span></span>
+        </label>
+
         <div class="row between wrap">
           <span class="muted small" id="limit-hint"></span>
           <button type="submit" id="submit" class="primary">Create package</button>
@@ -101,6 +108,7 @@
           <p id="result-sub" class="muted"></p>
         </div>
       </div>
+      <div id="deps" class="deps" hidden></div>
       <div id="quick" class="quick"></div>
       <div class="row wrap">
         <a id="download" class="button primary" href="#">Download zip</a>

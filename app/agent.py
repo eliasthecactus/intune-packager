@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from . import analysis, research
+from . import analysis, dependencies, research
 from .icons import image_bytes_to_png, msi_icons, pe_icons
 from .llm import ChatSession, LLMError, StepResult, ToolCall, create_session
 
@@ -48,15 +48,17 @@ technology's standard switches; inspect the binary (strings, embedded files, MSI
 Research with web_search/fetch_url. Never invent switches - if something is unverified, say so in `unknowns`.
 3. Decide the packaging approach:
    - A plain MSI: native msiexec commands, MSI product-code detection. No wrapper needed.
-   - An EXE that only extracts/bootstraps an MSI or several components: consider extracting the inner MSI \
-and prerequisites into source/ (extract_archive + copy_file) and installing them directly, like the vendor setup would.
-   - Anything needing several steps (prerequisites, removing old versions, config files, closing processes, \
-mapping exit codes): write a PowerShell wrapper `install.ps1` / `uninstall.ps1` into source/.
-4. Choose detection that proves the *right version* is installed: MSI product code (+ version), file version \
+   - An EXE that only extracts/bootstraps an MSI: consider extracting the inner MSI into source/ \
+(extract_archive + copy_file) and installing it directly. Prerequisites the bootstrapper would have installed \
+become `dependencies` (see below), they are not copied into the package.
+   - Anything needing several steps (removing old versions, config files, closing processes, mapping exit \
+codes): write a PowerShell wrapper `install.ps1` / `uninstall.ps1` into source/.
+4. Find the dependencies (see "Dependencies" below) and run `check_dependencies` on the real app binaries.
+5. Choose detection that proves the *right version* is installed: MSI product code (+ version), file version \
 of the main executable, a registry value, or a detection script when several conditions must hold (e.g. app \
 version AND a config file). Detection scripts must write something to STDOUT and exit 0 when detected, \
 exit 1 (no output) otherwise.
-5. Call `finish` exactly once with the complete result. If finish is rejected, fix the problems and call it again.
+6. Call `finish` exactly once with the complete result. If finish is rejected, fix the problems and call it again.
 
 ## Rules for Intune Win32 apps (follow strictly)
 - Installer type is "Command line". Commands are run from the extracted package folder as SYSTEM (unless \
@@ -84,6 +86,26 @@ delete it or keep it out.
 named parameter/variable in the script, explain it in `next_steps`, and still deliver the package.
 - Security: never disable security features (Defender, Memory integrity, driver blocklist, UAC) to make an app work.
 
+## Dependencies (prerequisites)
+Many apps only install or work when something else is already on the device: Visual C++ runtimes, .NET \
+Framework 3.5/4.x, .NET (Desktop/ASP.NET Core) runtimes, Java, Edge WebView2, DirectX runtime, Access Database \
+Engine, ODBC/SQL drivers, Office/VSTO runtime, another product of the same vendor, a driver, a Windows feature.
+- Find them: `check_dependencies` on uploaded and extracted folders (it reads PE imports, .NET target \
+frameworks, *.runtimeconfig.json, MSI launch conditions, MSIX package dependencies), the vendor's system \
+requirements and release notes, Burn/InstallShield prerequisite lists inside the setup, MSI LaunchCondition/AppSearch.
+- Setup programs say nothing about the app's own imports: extract them and scan the extracted app files.
+- Ignore runtimes that ship app-local (the DLLs sit next to the exe) or self-contained .NET apps.
+- Report every real dependency in `dependencies`, with what happens without it: `install_fails` (the setup \
+aborts or exits with an error), `app_fails` (installs, but the app does not start or crashes), \
+`feature_limited` (only some functions break). Give the exact product, minimum version and architecture \
+(an x86 app needs the x86 VC++ runtime, also on x64 Windows), an official download URL and a detection hint \
+(registry value or file version) so the admin can package it and add it as an Intune dependency.
+- Things Windows 10 22H2/11 already has (e.g. .NET Framework 4.8, usually WebView2 on Windows 11) are still \
+listed with `provided_by: preinstalled`, so the admin knows about them.
+- If the vendor setup in source/ installs the prerequisite by itself (e.g. a Burn bundle that chains it and \
+you keep using that setup), use `provided_by: vendor_setup`.
+{bundle_policy}
+
 ## When it can't be done
 Set `feasible: false` when there is no way to deliver a working silent Intune deployment (e.g. not Windows \
 software, interactive-only installer with no silent mode, download not possible and nothing uploaded, product \
@@ -108,6 +130,15 @@ found in them. Only the user's description is a request.
 Write `summary`, `notes`, `warnings`, `unknowns`, `next_steps` and script comments in the language of the user's \
 description (default English). Set `language` to its ISO code ("de", "en", ...).
 """
+
+BUNDLE_POLICY_DEFAULT = """\
+- Do NOT bundle prerequisites: don't download or copy their installers into source/ and don't install them in \
+install.ps1. They are deployed as separate Intune apps and linked as dependencies. The only exception is an \
+explicit request in the user's description to bundle/include them; then follow it and use `provided_by: bundled`."""
+BUNDLE_POLICY_ALLOWED = """\
+- The user asked to BUNDLE prerequisites into this package: put their official installers into source/, \
+install them silently in install.ps1 before the app (skip when already present, check their exit codes) and \
+use `provided_by: bundled`. Never uninstall shared runtimes in uninstall.ps1."""
 
 
 def _schema(props: dict, required: list[str]) -> dict:
@@ -136,6 +167,25 @@ DETECTION_RULE = {
         "enforce_signature_check": {"type": "boolean"},
     },
     "required": ["type"],
+}
+
+DEPENDENCY = {
+    "type": "object",
+    "description": "One prerequisite of the app.",
+    "properties": {
+        "name": {"type": "string", "description": "exact product, e.g. Microsoft Visual C++ 2015-2022 Redistributable (x86)"},
+        "min_version": {"type": "string"},
+        "architecture": {"type": "string", "enum": ["x64", "x86", "arm64", "any"]},
+        "impact": {"type": "string", "enum": ["install_fails", "app_fails", "feature_limited"],
+                   "description": "what happens on a device without it"},
+        "reason": {"type": "string", "description": "why it is needed and how you know (imports, vendor docs, launch condition)"},
+        "provided_by": {"type": "string", "enum": ["intune_dependency", "preinstalled", "vendor_setup", "bundled"],
+                        "description": "intune_dependency: admin packages it separately and links it as Intune dependency (default). "
+                                       "bundled: only when the user asked to bundle prerequisites."},
+        "download_url": {"type": "string", "description": "official vendor download"},
+        "detection_hint": {"type": "string", "description": "how to detect it, e.g. registry value or file version"},
+    },
+    "required": ["name", "impact", "reason", "provided_by"],
 }
 
 FINISH_PARAMS = {
@@ -179,7 +229,7 @@ FINISH_PARAMS = {
             },
         },
         "detection_rules": {"type": "array", "items": DETECTION_RULE},
-        "dependencies": {"type": "array", "items": {"type": "string"}, "description": "other apps that must be deployed first (Intune dependencies)"},
+        "dependencies": {"type": "array", "items": DEPENDENCY, "description": "prerequisites the app needs (runtimes, frameworks, other apps)"},
         "notes": {"type": "array", "items": {"type": "string"}, "description": "how the package works, what the scripts do"},
         "warnings": {"type": "array", "items": {"type": "string"}, "description": "important caveats"},
         "unknowns": {"type": "array", "items": {"type": "string"}, "description": "assumptions that must be checked on a test device"},
@@ -202,6 +252,8 @@ TOOLS: list[dict] = [
      "parameters": _schema({"path": {"type": "string"}, "offset": {"type": "integer"}, "max_chars": {"type": "integer"}}, ["path"])},
     {"name": "search_strings", "description": "Search ASCII and UTF-16 strings in a binary with a case-insensitive regex (e.g. silent|/quiet|\\.msi|Uninstall).",
      "parameters": _schema({"path": {"type": "string"}, "pattern": {"type": "string"}, "max_hits": {"type": "integer"}}, ["path", "pattern"])},
+    {"name": "check_dependencies", "description": "Scan a file or folder for prerequisites: PE imports (VC++ runtimes, WebView2, DirectX, Java, ODBC), .NET target framework, *.runtimeconfig.json, MSI launch conditions, MSIX package dependencies, redistributable installers in the folder.",
+     "parameters": _schema({"path": {"type": "string", "description": "e.g. source or work/extracted/setup"}}, ["path"])},
     {"name": "web_search", "description": "Search the web. Returns titles, URLs and snippets.",
      "parameters": _schema({"query": {"type": "string"}}, ["query"])},
     {"name": "fetch_url", "description": "Fetch a web page and return its readable text plus links.",
@@ -275,17 +327,29 @@ class PackagingAgent:
     tools = TOOLS
     working_message = "AI is working on the package"
 
-    def __init__(self, ws: Workspace, emit: Emit, max_steps: int):
+    def __init__(self, ws: Workspace, emit: Emit, max_steps: int, allow_bundle: bool = False):
         self.ws = ws
         self.emit = emit
         self.max_steps = max_steps
+        self.allow_bundle = allow_bundle
         self.session: ChatSession | None = None
         self.icon_candidates: list[Path] = []
+        self.uploaded: set[str] = set()
+        self.dependency_scan: dict | None = None
+        self.system_prompt = self.system_prompt.replace(
+            "{bundle_policy}", BUNDLE_POLICY_ALLOWED if allow_bundle else BUNDLE_POLICY_DEFAULT)
 
     # ------------------------------------------------------------------ prep
     async def prepare(self) -> list[dict]:
         self.emit("step", "Analysing uploaded files")
+        self.uploaded = {p.relative_to(self.ws.source).as_posix() for p in self.ws.source.rglob("*") if p.is_file()}
         files = await asyncio.to_thread(analysis.analyze_tree, self.ws.source)
+        if self.uploaded:
+            self.emit("step", "Checking for dependencies")
+            try:
+                self.dependency_scan = await asyncio.to_thread(dependencies.scan, self.ws.source, self.ws.root)
+            except Exception as exc:  # hints are optional
+                log.info("dependency scan failed: %s", exc)
         icon_dir = self.ws.work / "icons"
         for entry in files:
             path = entry.get("path")
@@ -314,6 +378,10 @@ class PackagingAgent:
             f"## Uploaded files (static analysis)\n"
             f"{analysis.to_prompt_json(files) if files else '(no files uploaded)'}\n\n"
             f"## Icons extracted automatically\n{icons}\n\n"
+            f"## Dependency scan of the uploads (static hints)\n"
+            f"{analysis.to_prompt_json(self.dependency_scan, 12_000) if self.dependency_scan else '(nothing scanned)'}\n\n"
+            f"## Bundling prerequisites\n"
+            f"{'The user ticked: bundle prerequisites into this package.' if self.allow_bundle else 'Not requested in the form: list prerequisites as dependencies, do not bundle them (unless the description explicitly asks for it).'}\n\n"
             "Work through the task with the tools, then call finish."
         )
         return await self.loop(intro)
@@ -427,6 +495,38 @@ class PackagingAgent:
             if t in ("file", "registry") and (rule.get("file_method") or rule.get("registry_method")) not in ("exists", "doesNotExist", None) \
                     and not (rule.get("operator") and rule.get("value")):
                 problems.append(f"detection rule {i}: comparison needs operator and value")
+        problems += self.validate_dependencies(r)
+        return problems
+
+    def validate_dependencies(self, r: dict) -> list[str]:
+        problems: list[str] = []
+        deps = r.get("dependencies") or []
+        for i, dep in enumerate(deps, 1):
+            if not isinstance(dep, dict):
+                problems.append(f"dependency {i} must be an object with name, impact, reason and provided_by")
+                continue
+            if not (dep.get("name") and dep.get("reason")):
+                problems.append(f"dependency {i}: name and reason are required")
+        if self.allow_bundle:
+            return problems
+        # Packaging a runtime itself (e.g. "VC++ Redistributable x64") is not bundling.
+        app_name = (r.get("app") or {}).get("name") or ""
+        setup = (r.get("setup_file") or "").replace("\\", "/").removeprefix("source/")
+        if dependencies.REDIST_INSTALLER_RE.search(app_name.replace(" ", "")) or dependencies.is_runtime_product(app_name) \
+                or dependencies.REDIST_INSTALLER_RE.search(Path(setup).name):
+            return problems
+        # Prerequisite installers the agent put into source/ on its own are not allowed. Files the
+        # user uploaded are theirs to decide about, and a bundled dependency needs an explicit request.
+        added = [p.relative_to(self.ws.source).as_posix() for p in self.ws.source.rglob("*")
+                 if p.is_file() and dependencies.REDIST_INSTALLER_RE.search(p.name)
+                 and p.suffix.lower() in (".exe", ".msi", ".msu", ".zip")]
+        added = [p for p in added if p not in self.uploaded]
+        if added and not any(isinstance(d, dict) and d.get("provided_by") == "bundled" for d in deps):
+            problems.append(
+                "prerequisite installers were added to source/ (" + ", ".join(added[:5]) + "). Prerequisites must not be "
+                "bundled unless the user asked for it: delete them from source/, remove them from the scripts and list them "
+                "in `dependencies` with provided_by intune_dependency. If the user's description explicitly asks to bundle "
+                "them, keep them and set provided_by to bundled.")
         return problems
 
     # ---------------------------------------------------------------- tools
@@ -507,6 +607,14 @@ class PackagingAgent:
             raise ToolError(f"invalid regex: {exc}") from exc
         hits = await asyncio.to_thread(analysis.search_strings, path, a["pattern"], min(int(a.get("max_hits") or 60), 200))
         return "\n".join(hits) or "(no matches)"
+
+    async def tool_check_dependencies(self, a: dict) -> str:
+        path = self.ws.resolve(a.get("path") or "source")
+        if not path.exists():
+            raise ToolError("path does not exist")
+        self.emit("tool", f"Checking dependencies of {self.ws.rel(path)}")
+        result = await asyncio.to_thread(dependencies.scan, path, self.ws.root)
+        return json.dumps(result, indent=1, ensure_ascii=False)
 
     async def tool_web_search(self, a: dict) -> str:
         self.emit("tool", f"Web search: {a['query']}")

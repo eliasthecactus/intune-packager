@@ -45,6 +45,7 @@ function setMode(m) {
   $("drop-hint").textContent = t.hint;
   $("description").placeholder = t.placeholder;
   $("desc-optional").hidden = m !== "app";
+  $("bundle-wrap").hidden = m !== "app";
   $("submit").textContent = t.submit;
   $("form-error").hidden = true;
 }
@@ -199,6 +200,7 @@ $("job-form").addEventListener("submit", (e) => {
   }
   const fd = new FormData();
   fd.append("mode", mode);
+  if (mode === "app" && $("bundle-deps").checked) fd.append("bundle_dependencies", "1");
   fd.append("description", description);
   fd.append("paths", JSON.stringify(files.map((f) => f.path)));
   files.forEach((f) => fd.append("files", f.file, f.file.name));
@@ -317,6 +319,7 @@ function renderResult(jobId, data) {
   const logo = $("result-logo");
   if (ui.logo) { logo.src = `/api/jobs/${jobId}/logo`; logo.hidden = false; } else logo.hidden = true;
 
+  renderDependencies(ui.dependencies || []);
   const quick = $("quick");
   quick.innerHTML = "";
   if (ui.feasible) {
@@ -327,7 +330,46 @@ function renderResult(jobId, data) {
   finishResult(jobId, data, ui);
 }
 
+const IMPACT = { install_fails: "Installation fails", app_fails: "App does not start", feature_limited: "Some features break" };
+const PROVIDED = { preinstalled: "usually already on Windows", vendor_setup: "installed by the vendor setup", bundled: "bundled in this package" };
+
+function renderDependencies(deps) {
+  const box = $("deps");
+  box.innerHTML = "";
+  const todo = deps.filter((d) => (d.provided_by || "intune_dependency") === "intune_dependency");
+  const info = deps.filter((d) => !todo.includes(d));
+  box.hidden = !deps.length;
+  if (!deps.length) return;
+  box.className = `deps ${todo.length ? "warn" : "info"}`;
+  const head = document.createElement("p");
+  head.className = "deps-head";
+  head.textContent = todo.length
+    ? `Needs ${todo.length} prerequisite${todo.length > 1 ? "s" : ""} first. Package ${todo.length > 1 ? "each" : "it"} as its own Win32 app and add ${todo.length > 1 ? "them" : "it"} under Dependencies (Automatically install).`
+    : "Prerequisites (nothing to deploy separately):";
+  box.appendChild(head);
+  const ul = document.createElement("ul");
+  [...todo, ...info].forEach((d) => {
+    const li = document.createElement("li");
+    const meta = [d.min_version && `≥ ${d.min_version}`, d.architecture && d.architecture !== "any" && d.architecture].filter(Boolean).join(" · ");
+    const tag = todo.includes(d) ? `<span class="impact">${esc(IMPACT[d.impact] || "Required")} without it</span>` : `<span class="muted">${esc(PROVIDED[d.provided_by] || d.provided_by)}</span>`;
+    li.innerHTML = `<strong>${esc(d.name)}</strong>${meta ? ` <span class="muted small">${esc(meta)}</span>` : ""} ${tag}` +
+      (d.reason ? `<div class="muted small">${esc(d.reason)}</div>` : "");
+    if (d.download_url && /^https:\/\//i.test(d.download_url)) {
+      const a = document.createElement("a");
+      a.href = d.download_url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.className = "small";
+      a.textContent = "Official download";
+      li.appendChild(a);
+    }
+    ul.appendChild(li);
+  });
+  box.appendChild(ul);
+}
+
 function renderRemediation(jobId, data) {
+  $("deps").hidden = true;
   const ui = data.result;
   const r = ui.result || {};
   $("result-title").textContent = r.name || "Remediation";
