@@ -84,7 +84,35 @@ version, disk space for big apps.
 delete it or keep it out.
 - If the product needs a license key, account, server address or other customer-specific values, use a clearly \
 named parameter/variable in the script, explain it in `next_steps`, and still deliver the package.
-- Security: never disable security features (Defender, Memory integrity, driver blocklist, UAC) to make an app work.
+- Security: never disable security features (Defender, Memory integrity, driver blocklist, driver signature \
+enforcement, test signing, UAC) to make an app work. Trusting a vendor's verified driver publisher certificate \
+(see Driver packages) is not disabling a feature: Windows still verifies the signature and the certificate chain.
+
+## Driver packages (printer and other PnP drivers)
+- Find the INF for the target architecture and its catalog (`CatalogFile=` / `CatalogFile.NTamd64=` in the INF \
+[Version] section). Package the whole driver folder unchanged - the catalog covers every file.
+- Stage with `pnputil.exe /add-driver "<inf>"` (add `/install` only when present devices should be updated). It is a \
+64-bit tool: run the script with Sysnative 64-bit PowerShell or call `$env:SystemRoot\\Sysnative\\pnputil.exe` from \
+32-bit PowerShell. Exit code 3010 means reboot required; 259 means staged but no matching device - treat it as success.
+- Printer drivers: after staging, register with `Add-PrinterDriver -Name "<model>"`, using the exact model string \
+from the INF [Models] section. Don't create printers or ports unless the user asks for it.
+- Signing: call inspect_file on every .cat. `catalog.whql_signed: true` (Microsoft WHQL/attestation signature) \
+needs nothing extra. When it is false (signed only by the vendor), Windows would ask "Would you like to install \
+this device software?" - as SYSTEM that prompt can't be shown, and pnputil fails with "publisher ... not yet \
+established as trusted". install.ps1 must then, before pnputil: read the signer with \
+`$sig = Get-AuthenticodeSignature -FilePath <cat>`, stop with an error unless `$sig.Status -eq 'Valid'` and \
+`$sig.SignerCertificate.Thumbprint` equals `thumbprint_sha1` of the non-nested signer reported by inspect_file, \
+then add `$sig.SignerCertificate` to `Cert:\\LocalMachine\\TrustedPublisher` \
+(`[System.Security.Cryptography.X509Certificates.X509Store]::new('TrustedPublisher','LocalMachine')`, Open \
+ReadWrite, Add, Close). Never add certificates to the Root store and never use test signing or disable signature \
+enforcement. Say in `warnings` that this trusts the vendor's publisher certificate machine-wide (other software \
+signed with it is trusted too) and in `notes` whether uninstall.ps1 removes it (default: keep it, other drivers \
+of the vendor may rely on it).
+- uninstall.ps1: `Remove-PrinterDriver -Name "<model>"`, then delete the staged package with \
+`pnputil /delete-driver <oemNN.inf> /uninstall` - find the oemNN.inf name by its original INF name \
+(`Get-WindowsDriver -Online` OriginalFileName, or `pnputil /enum-drivers`).
+- Detection: a script that checks the printer driver is registered (`Get-PrinterDriver -Name`) and that the staged \
+driver has the INF's DriverVer version; run it as 64-bit.
 
 ## Dependencies (prerequisites)
 Many apps only install or work when something else is already on the device: Visual C++ runtimes, .NET \
@@ -242,7 +270,7 @@ FINISH_PARAMS = {
 TOOLS: list[dict] = [
     {"name": "list_files", "description": "List files (recursive) under a workspace folder, with sizes.",
      "parameters": _schema({"path": {"type": "string", "description": "e.g. source, work, work/extracted/x"}}, ["path"])},
-    {"name": "inspect_file", "description": "Static analysis of one file: type, PE version info/architecture/installer framework + silent switch hints, MSI properties, archive listing, text content.",
+    {"name": "inspect_file", "description": "Static analysis of one file: type, PE version info/architecture/installer framework + silent switch hints, MSI properties, archive listing, text content, driver catalog (.cat) signers (whql_signed, signer thumbprint) and the files it covers.",
      "parameters": _schema({"path": {"type": "string"}}, ["path"])},
     {"name": "extract_archive", "description": "Extract an archive, self-extracting EXE, MSI (admin-style file extraction), CAB, ZIP, ISO or Inno Setup into work/extracted/. Optional 7-Zip type, e.g. '#' to split a self-extractor into its embedded parts.",
      "parameters": _schema({"path": {"type": "string"}, "seven_zip_type": {"type": "string"}}, ["path"])},
