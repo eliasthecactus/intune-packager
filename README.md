@@ -21,6 +21,20 @@ The agent reads who signed each driver catalog (`.cat`). If it's signed only by 
 (WHQL), `install.ps1` first adds the verified signer certificate to the machine's Trusted Publishers store, because
 `pnputil` fails as SYSTEM otherwise. The generated README warns that this trust is machine-wide.
 
+### Dependencies
+
+Many apps only install or start when a prerequisite is already on the device: Visual C++ runtimes, .NET
+Framework or .NET (Desktop / ASP.NET Core) runtimes, Java, Edge WebView2, DirectX runtime, ODBC drivers or another
+product of the same vendor. The packager finds them (PE imports, .NET target frameworks, `*.runtimeconfig.json`,
+MSI launch conditions, MSIX package dependencies, vendor documentation) and shows them at the top of the result
+and the README: what is needed, which version and architecture, what happens without it (install fails, app does
+not start, some features break), an official download and a detection hint.
+
+Prerequisites are **not bundled** into the package by default. Package each one as its own Win32 app and add it
+to the app under *Dependencies* with *Automatically install*, so it is deployed once and shared by all apps that
+need it. If you do want them inside the package, tick *Bundle prerequisites into the package* or ask for it in
+the description.
+
 ### Remediation mode
 
 Switch the toggle on the start page to **Remediation** to create an
@@ -157,14 +171,18 @@ addresses are blocked (SSRF protection) unless `ALLOW_PRIVATE_URLS=true`.
    - PE version info, architecture, signature, manifest
    - installer framework detection (Inno, NSIS, WiX Burn, InstallShield, InstallAnywhere, Squirrel, …) with silent-switch hints
    - MSI properties and tables, MSIX manifest, archive listings
+   - prerequisite hints from PE imports, .NET target frameworks, runtimeconfig files, MSI launch conditions and
+     MSIX package dependencies (app-local runtimes, self-contained .NET apps and setup stubs are filtered out)
    - icon extraction
 3. The agent works with tools. It can:
    - inspect files, extract archives and self-extractors, query MSI tables and search strings
+   - scan extracted app files for prerequisites
    - search the web, read pages and download files
    - write wrapper scripts into the package, copy extracted files into it and delete junk
    - choose a logo
 4. It calls `finish` with a structured result. The server validates it (setup file exists, commands without
-   placeholders, detection rules complete) and sends problems back to the AI to fix.
+   placeholders, detection rules complete, no prerequisite installers added to the package unless bundling was
+   requested) and sends problems back to the AI to fix.
 5. The server builds the `.intunewin`, renders the README and zips everything. Uploaded and extracted files are
    deleted after the job, and results expire after `JOB_TTL_HOURS`.
 

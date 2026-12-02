@@ -179,3 +179,15 @@ summary { cursor: pointer; font-weight: 600; }
   .topbar { padding: 12px 16px; }
   .result-head { align-items: flex-start; }
 }
+
+.check { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.check input { margin-top: 4px; }
+
+.deps { border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; border: 1px solid var(--border); }
+.deps.warn { background: var(--warn-soft); border-color: transparent; }
+.deps-head { margin: 0 0 6px; font-weight: 600; }
+.deps.warn .deps-head { color: var(--warn); }
+.deps ul { margin: 0; padding-left: 1.2em; }
+.deps li { margin: 6px 0; overflow-wrap: anywhere; }
+.deps .impact { font-size: .78rem; font-weight: 600; color: var(--warn); white-space: nowrap; }
+.deps a { display: inline-block; margin-top: 2px; }
