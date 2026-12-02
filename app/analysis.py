@@ -81,6 +81,8 @@ def detect_kind(path: Path) -> str:
         return "7z"
     if head[:4] == b"MSCF":
         return "cab"
+    if ext == ".cat" and head[:1] == b"\x30":
+        return "catalog"
     if ext in TEXT_EXTENSIONS:
         return "text"
     if ext in (".png", ".jpg", ".jpeg", ".ico", ".gif", ".bmp", ".svg", ".webp"):
@@ -283,6 +285,213 @@ def msix_manifest(path: Path) -> str | None:
     return None
 
 
+# ------------------------------------------------------------- driver catalogs
+# A driver catalog (.cat) is a PKCS#7 SignedData whose content is a Microsoft certificate trust list
+# (the hashes of the driver files). Windows only installs a driver package silently (pnputil as SYSTEM)
+# when the catalog's signer is trusted for drivers: a Microsoft signature (WHQL / attestation) or a
+# publisher certificate in Cert:\LocalMachine\TrustedPublisher. Signatures are not verified here -
+# Windows does that at install time - this only reports who signed it.
+OID_SIGNED_DATA = "1.2.840.113549.1.7.2"
+OID_CTL = "1.3.6.1.4.1.311.10.1"
+OID_NESTED_SIGNATURE = "1.3.6.1.4.1.311.2.4.1"
+OID_COUNTERSIGNATURE = "1.2.840.113549.1.9.6"
+OID_RFC3161_TIMESTAMP = "1.3.6.1.4.1.311.3.3.1"
+OID_CAT_NAMEVALUE = "1.3.6.1.4.1.311.12.2.1"
+
+
+class _Tlv:
+    __slots__ = ("tag", "content", "raw")
+
+    def __init__(self, tag: int, content: bytes, raw: bytes):
+        self.tag, self.content, self.raw = tag, content, raw
+
+    @property
+    def children(self) -> list["_Tlv"]:
+        return _der_items(self.content)
+
+
+def _der_items(data: bytes) -> list[_Tlv]:
+    """Split DER bytes into TLVs (single-byte tags, definite lengths - enough for catalogs)."""
+    items, pos = [], 0
+    while pos < len(data):
+        start, tag = pos, data[pos]
+        if tag & 0x1F == 0x1F:
+            raise ValueError("multi-byte ASN.1 tags are not supported")
+        if pos + 1 >= len(data):
+            raise ValueError("truncated DER data")
+        length = data[pos + 1]
+        pos += 2
+        if length == 0x80:
+            raise ValueError("indefinite length encoding is not DER")
+        if length & 0x80:
+            n = length & 0x7F
+            length = int.from_bytes(data[pos: pos + n], "big")
+            pos += n
+        if pos + length > len(data):
+            raise ValueError("truncated DER data")
+        items.append(_Tlv(tag, data[pos: pos + length], data[start: pos + length]))
+        pos += length
+    return items
+
+
+def _oid(content: bytes) -> str:
+    parts, value = [], 0
+    for b in content:
+        value = (value << 7) | (b & 0x7F)
+        if not b & 0x80:
+            parts.append(value)
+            value = 0
+    first = min(parts[0] // 40, 2)
+    return ".".join(str(p) for p in [first, parts[0] - 40 * first, *parts[1:]])
+
+
+def _name_attr(name, oid) -> str:
+    attrs = name.get_attributes_for_oid(oid)
+    return str(attrs[0].value) if attrs else ""
+
+
+def _cert_summary(cert) -> dict:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.x509.oid import NameOID
+
+    cn, org = _name_attr(cert.subject, NameOID.COMMON_NAME), _name_attr(cert.subject, NameOID.ORGANIZATION_NAME)
+    microsoft = (
+        org == "Microsoft Corporation" and cn.startswith("Microsoft Windows")
+        and _name_attr(cert.issuer, NameOID.ORGANIZATION_NAME) == "Microsoft Corporation"
+    )
+    return {
+        "subject": cert.subject.rfc4514_string(),
+        "issuer": cert.issuer.rfc4514_string(),
+        "organization": org,
+        "common_name": cn,
+        "serial": format(cert.serial_number, "X"),
+        "thumbprint_sha1": cert.fingerprint(hashes.SHA1()).hex().upper(),
+        "not_before": cert.not_valid_before_utc.date().isoformat(),
+        "not_after": cert.not_valid_after_utc.date().isoformat(),
+        "microsoft": microsoft,
+    }
+
+
+def _catalog_signers(content_info: _Tlv, nested: bool = False, depth: int = 0) -> list[dict]:
+    from cryptography import x509
+
+    oid_tlv, explicit = content_info.children[:2]
+    if _oid(oid_tlv.content) != OID_SIGNED_DATA:
+        raise ValueError("not a PKCS#7 SignedData structure")
+    signed_data = explicit.children[0].children
+    certs = []
+    for item in signed_data[3:]:
+        if item.tag == 0xA0:  # [0] IMPLICIT certificates
+            for c in item.children:
+                if c.tag == 0x30:
+                    try:
+                        certs.append(x509.load_der_x509_certificate(c.raw))
+                    except ValueError:
+                        pass
+    signer_infos = signed_data[-1]
+    if signer_infos.tag != 0x31:
+        raise ValueError("SignerInfos not found")
+
+    signers: list[dict] = []
+    for si in signer_infos.children:
+        fields = si.children
+        sid, cert = fields[1], None
+        if sid.tag == 0x30:  # IssuerAndSerialNumber
+            issuer_raw, serial = sid.children[0].raw, int.from_bytes(sid.children[1].content, "big", signed=True)
+            matches = [c for c in certs if c.serial_number == serial]
+            cert = next((c for c in matches if c.issuer.public_bytes() == issuer_raw), matches[0] if matches else None)
+        elif sid.tag == 0x80:  # [0] SubjectKeyIdentifier
+            for c in certs:
+                try:
+                    ski = c.extensions.get_extension_for_class(x509.SubjectKeyIdentifier).value.digest
+                except x509.ExtensionNotFound:
+                    continue
+                if ski == sid.content:
+                    cert = c
+        entry = _cert_summary(cert) if cert else {"subject": "(signer certificate not embedded)", "microsoft": False}
+        entry["nested"] = nested
+        entry["timestamped"] = False
+        nested_signers: list[dict] = []
+        unsigned = next((f for f in fields[3:] if f.tag == 0xA1), None)
+        for attr in unsigned.children if unsigned else []:
+            attr_oid, values = attr.children[:2]
+            oid = _oid(attr_oid.content)
+            if oid in (OID_COUNTERSIGNATURE, OID_RFC3161_TIMESTAMP):
+                entry["timestamped"] = True
+            elif oid == OID_NESTED_SIGNATURE and depth < 3:
+                for value in values.children:
+                    nested_signers += _catalog_signers(value, nested=True, depth=depth + 1)
+        signers.append(entry)
+        signers += nested_signers
+    return signers
+
+
+def _catalog_names(node: _Tlv, out: list[tuple[str, str]], depth: int = 0) -> None:
+    """Collect CAT_NAMEVALUE entries (BMPString name, INTEGER flags, OCTET STRING UTF-16 value)."""
+    if depth > 12 or not node.tag & 0x20:
+        return
+    kids = node.children
+    if len(kids) == 3 and [k.tag for k in kids] == [0x1E, 0x02, 0x04]:
+        name = kids[0].content.decode("utf-16-be", "replace")
+        out.append((name, kids[2].content.decode("utf-16-le", "replace").rstrip("\0")))
+        return
+    for i, kid in enumerate(kids):
+        # catalog-level attributes are wrapped in an OCTET STRING after the CAT_NAMEVALUE OID
+        if kid.tag == 0x04 and i and kids[0].tag == 0x06 and _oid(kids[0].content) == OID_CAT_NAMEVALUE:
+            for inner in _der_items(kid.content):
+                _catalog_names(inner, out, depth + 1)
+        else:
+            _catalog_names(kid, out, depth + 1)
+
+
+def catalog_info(path: Path) -> dict:
+    data = path.read_bytes()
+    items = _der_items(data)
+    if not items or items[0].tag != 0x30:
+        raise ValueError("not a DER-encoded catalog")
+    content_info = items[0]
+    signers = _catalog_signers(content_info)
+
+    names: list[tuple[str, str]] = []
+    members = 0
+    encap = content_info.children[1].children[0].children[2]
+    if len(encap.children) > 1 and _oid(encap.children[0].content) == OID_CTL:
+        ctl = encap.children[1].children[0]
+        if ctl.tag == 0x04:  # some tools wrap the CTL in an OCTET STRING
+            ctl = _der_items(ctl.content)[0]
+        _catalog_names(ctl, names)
+        for field in ctl.children:  # trustedSubjects: SEQUENCE OF SEQUENCE { OCTET STRING hash, SET attrs }
+            kids = field.children if field.tag == 0x30 else []
+            if kids and all(k.tag == 0x30 and k.children[:1] and k.children[0].tag == 0x04 for k in kids):
+                members = len(kids)
+
+    files = [v for n, v in names if n.lower() == "file"]
+    attributes = {n: v for n, v in names if n.lower() != "file"}
+    primary = next((s for s in signers if not s["nested"]), {})
+    ms = any(s["microsoft"] for s in signers)
+    info = {
+        "signer": primary.get("organization") or primary.get("common_name") or primary.get("subject", ""),
+        "whql_signed": ms,
+        "signers": signers,
+        "member_count": members,
+        "inf_files": sorted({f for f in files if f.lower().endswith(".inf")}),
+        "files": files[:60],
+        "attributes": dict(list(attributes.items())[:20]),
+        "signature_verified": False,
+    }
+    if len(files) > 60:
+        info["files_note"] = f"{len(files)} files listed in the catalog, first 60 shown"
+    if ms:
+        info["install_hint"] = "Microsoft-signed (WHQL/attestation): pnputil can stage it as SYSTEM without extra trust."
+    else:
+        info["install_hint"] = (
+            "Not Microsoft-signed, only by the vendor. As SYSTEM, pnputil /add-driver fails ('publisher ... not yet "
+            "established as trusted') unless the signer certificate is in Cert:\\LocalMachine\\TrustedPublisher. "
+            "install.ps1 must add it first (read it from the .cat with Get-AuthenticodeSignature, require Status Valid)."
+        )
+    return info
+
+
 # ---------------------------------------------------------------------- strings
 def search_strings(path: Path, pattern: str, max_hits: int = 60, context: int = 0) -> list[str]:
     regex = re.compile(pattern, re.IGNORECASE)
@@ -320,6 +529,8 @@ def analyze_file(path: Path, root: Path) -> dict:
             entry["note"] = "Patch/transform file - needs a base MSI"
         elif kind == "msix":
             entry["appx_manifest"] = msix_manifest(path)
+        elif kind == "catalog":
+            entry["catalog"] = catalog_info(path)
         elif kind in ("zip", "7z", "cab", "disk-image"):
             entry["listing"] = archive_listing(path, 80)
         elif kind == "text" and size < 2 * 1024 * 1024:
@@ -337,7 +548,7 @@ def analyze_tree(root: Path, max_files: int = 400) -> list[dict]:
             results.append({"note": f"{len(files) - max_files} more files not analysed (use list_files/inspect_file)"})
             break
         # deep analysis only for interesting files; plain listing for the rest in big trees
-        if len(files) > 60 and detect_kind(path) not in ("pe", "msi", "msix", "text", "zip", "7z", "cab"):
+        if len(files) > 60 and detect_kind(path) not in ("pe", "msi", "msix", "text", "zip", "7z", "cab", "catalog"):
             results.append({"path": path.relative_to(root).as_posix(), "size_bytes": path.stat().st_size})
             continue
         results.append(analyze_file(path, root))
