@@ -430,8 +430,10 @@ async def test_runners(request: Request):
         plugin = runners.get(r["type"])
         if plugin:
             st = r["status"] or {}
+            images = [i.get("name") for i in ((st.get("capabilities") or {}).get("images") or []) if isinstance(i, dict)]
             out.append({"id": r["id"], "name": r["name"], "type_label": plugin.label, "online": bool(st.get("online")),
-                        "message": st.get("message") or "Not checked yet", "checked": st.get("checked")})
+                        "message": st.get("message") or "Not checked yet", "checked": st.get("checked"),
+                        "images": images, "default_image": (r["config"] or {}).get("image") if images else None})
     return out
 
 
@@ -440,7 +442,7 @@ async def start_test(request: Request, job_id: str):
     job = _job(request, job_id)
     body = await _body(request)
     try:
-        run = tests.start(job, str(body.get("runner_id") or ""))
+        run = tests.start(job, str(body.get("runner_id") or ""), str(body.get("image") or "") or None)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return run.public()

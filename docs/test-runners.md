@@ -15,7 +15,7 @@ Runners are plugins. Built in today:
 | Type | Status | What it is |
 |---|---|---|
 | Windows machine | available | A Windows PC or VM you provide, reached over SSH |
-| Linux VM host | planned (phase 2) | A Debian host with QEMU/KVM that starts a fresh Windows VM for every test |
+| Linux VM host | available | A Debian/Ubuntu host with QEMU/KVM that starts a fresh Windows VM for every test |
 
 ## Settings page
 
@@ -89,6 +89,95 @@ After the reset the runner waits (*Wait after reset*, default 45 s) and then ret
 - No live view of the screen. An installer that shows a dialog in session 0 hangs until the timeout; the report
   then lists the processes that were still running.
 - One test at a time per Windows machine.
+
+## Linux VM host
+
+Every test runs in a **fresh Windows VM**: the host creates a copy-on-write overlay of a golden image, boots it,
+runs the test and deletes the overlay. No reset is needed, several tests can run in parallel, and users can pick
+the image per test (for example `win11-bare` and `win11-runtimes`: a package that only passes on the second one
+is missing a runtime).
+
+### What the host needs
+
+- Debian 12/13 or Ubuntu 22.04+, x86_64, with VT-x/AMD-V. If the host is itself a VM, nested virtualisation
+  must be on (Proxmox: CPU type `host`).
+- About 4 GB RAM and 2 vCPUs per parallel test plus 1 GB for the host, an SSD with 70 GB+ per image.
+- SSH reachable from the packager. Nothing else is opened.
+- Internet access for the VMs (some installers download components).
+
+### How it works
+
+```
+packager ──SSH (key may only run ip-vmhost)──► VM host
+                                               ├─ ip-vmhost: overlay of the image, package CD, QEMU
+                                               └─ Windows VM ◄── QEMU guest agent (SYSTEM)
+                                                    └─ Invoke-PackageTest.ps1, the same harness as on a Windows machine
+```
+
+- The packager uploads the harness, the test spec and the package and starts the test. `ip-vmhost` runs the test
+  in the background, so a dropped SSH connection does not stop it. The packager polls the progress.
+- The package reaches the VM as a read-only CD. Commands run through the QEMU guest agent, which runs as
+  LocalSystem, and the harness then emulates the Intune Management Extension exactly as on a Windows machine.
+- At the end the host takes a screenshot of the VM screen (also when Windows does not boot), downloads the result
+  and the logs, stops the VM and deletes the overlay. The packager then removes the run on the host.
+- QEMU runs as the unprivileged user `ipr-vmhost`, not through libvirt. libvirt is only used for the VM network.
+
+### Security
+
+- The runner's key is in `authorized_keys` with `restrict,command="/usr/local/bin/ip-vmhost ssh"`: no shell, no
+  port forwarding, no SFTP. `ip-vmhost` only accepts its own commands, checks every argument (run ids, file names,
+  sizes) and only works inside `/var/lib/ip-vmhost`.
+- The VMs are in their own network `ipr-isolated` (NAT). nftables drops their traffic to private, link-local and
+  multicast addresses and to the host itself, except DHCP and DNS. VMs have no open ports to the outside.
+- The golden images are read-only; every run writes only to its own overlay, which is deleted afterwards.
+- `qemu-bridge-helper` is made setuid root (this is how unprivileged QEMU joins a bridge). It only allows the
+  bridges listed in `/etc/qemu/bridge.conf`, which is just `virbr-ipr`.
+- If you use `nftables.service` with `flush ruleset`, restart `ip-vmhost-firewall.service` after reloading it.
+
+### Setting it up
+
+1. Settings → **Add runner** → *Linux VM host*. Enter the host; keep *VM network* unless `10.251.0.0/24` exists in
+   your LAN. Save.
+2. **Show setup script**, read it and run it once as root on the host: `sudo bash setup-<name>.sh`. It installs
+   QEMU/KVM, OVMF, swtpm, xorriso and libvirt, creates the user `ipr-vmhost`, installs `/usr/local/bin/ip-vmhost`,
+   adds the runner's key (restricted, see above) and creates the isolated network. Run it again after updating
+   the packager (the check warns when the helper versions differ) or after changing *Parallel tests*.
+3. Build an image (next section). `sudo -u ipr-vmhost ip-vmhost doctor` shows what is still missing.
+4. **Test connection**. The host key is pinned on first contact, like for Windows machines.
+
+### Building images
+
+[vmhost/packer](../vmhost/packer) contains a Packer template that installs Windows unattended, adds the VirtIO
+drivers and the QEMU guest agent, turns Windows Update off and imports the result:
+
+```bash
+# on the VM host, once: Packer from HashiCorp's apt repository, see vmhost/packer/README.md
+git clone https://github.com/eliasthecactus/intune-packager.git && cd intune-packager/vmhost/packer
+sudo ./build.sh --iso /srv/iso/Win11_Enterprise_Eval_x64.iso                     # -> win11-bare
+sudo ./build.sh --iso /srv/iso/Win11_Enterprise_Eval_x64.iso --variant runtimes  # -> win11-runtimes
+```
+
+The `runtimes` variant adds the Visual C++ 2015-2022 redistributables (x86, x64), the .NET Desktop Runtimes 8 and
+10 (x86, x64) and WebView2. Rebuild the images about once a month: Windows Update is off inside them, and
+evaluation media expire after 90 days. The check warns when an image is older than 60 days.
+
+You can also import any Windows disk that has the QEMU guest agent and the VirtIO serial driver installed:
+
+```bash
+sudo ip-vmhost image import win10-22h2 /path/win10.qcow2 --vars /path/OVMF_VARS.fd   # UEFI
+sudo ip-vmhost image import win10-legacy /path/win10.vmdk --firmware bios --nic e1000e
+sudo ip-vmhost image list
+```
+
+Options: `--memory` (MB, default 4096), `--cpus` (2), `--disk-bus sata|virtio` (sata), `--nic virtio|e1000e`,
+`--tpm` (a fresh TPM 2.0 per run), `--secure-boot`, `--replace`, `--move`.
+
+### Limits
+
+- The same limits as for Windows machines apply: install behavior *System* only, no reboots.
+- Screenshots show the console. Installers running as SYSTEM draw on a hidden desktop, so the dialog of a hanging
+  install is usually not visible; the report lists the processes that were still running instead.
+- x64 Windows only, no ARM64.
 
 ## Writing a runner plugin
 

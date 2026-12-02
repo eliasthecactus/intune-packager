@@ -9,6 +9,7 @@ import logging
 from importlib.metadata import entry_points
 
 from .base import CheckResult, Field, RunnerContext, RunnerError, RunnerPlugin
+from .vmhost import VmHostRunner
 from .windows import WindowsMachineRunner
 
 log = logging.getLogger(__name__)
@@ -36,6 +37,7 @@ def _load_external() -> None:
 
 
 register(WindowsMachineRunner())
+register(VmHostRunner())
 _load_external()
 
 __all__ = ["CheckResult", "Field", "PLUGINS", "RunnerContext", "RunnerError", "RunnerPlugin", "get", "register"]

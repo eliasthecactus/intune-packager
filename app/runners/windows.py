@@ -91,6 +91,12 @@ class WindowsMachineRunner(RunnerPlugin):
     label = "Windows machine"
     description = "A Windows PC or VM you provide. The packager connects over SSH and runs each test directly on it."
     icon = "windows"
+    setup_info = {
+        "intro": "Run the setup script once on the test machine in an elevated Windows PowerShell. It installs the "
+                 "OpenSSH server, creates the account {user}, adds this runner's public key and opens port 22. "
+                 "Read it before you run it.",
+        "label": "Setup script (PowerShell, run as administrator)", "ext": "ps1",
+    }
     requirements = [
         "Windows 10 22H2 or Windows 11, x64",
         "OpenSSH Server, TCP 22 reachable from the packager",
