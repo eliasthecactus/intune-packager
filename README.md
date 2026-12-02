@@ -16,6 +16,11 @@ returns a zip with:
 
 If a silent deployment isn't possible, the app says so, explains why and lists what would be needed.
 
+Driver packages (printer and other PnP drivers) are staged with `pnputil` and registered with `Add-PrinterDriver`.
+The agent reads who signed each driver catalog (`.cat`). If it's signed only by the vendor and not by Microsoft
+(WHQL), `install.ps1` first adds the verified signer certificate to the machine's Trusted Publishers store, because
+`pnputil` fails as SYSTEM otherwise. The generated README warns that this trust is machine-wide.
+
 ### Remediation mode
 
 Switch the toggle on the start page to **Remediation** to create an
