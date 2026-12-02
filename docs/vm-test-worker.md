@@ -1,6 +1,11 @@
 # Concept: VM test worker
 
-> Status: **concept / roadmap**. Nothing here is implemented yet.
+> Status: **phase 1 implemented** as plugin-based test runners with the *Windows machine* type
+> (see [test-runners.md](test-runners.md)). The Linux VM host is next.
+>
+> Change against the first version of this concept: the packager **connects to runners over SSH** instead of
+> workers pulling jobs. Runners are added on the settings page (host, user, generated key, test), which needs no
+> extra service on the target. A pull-based agent stays an option for hosts behind NAT.
 
 The packager builds Intune Win32 apps without ever executing the installer. Everything it knows comes from
 static analysis and web research, so every result carries the note "test on a pilot device". The VM test
@@ -143,14 +148,12 @@ Faster starts (later): save a booted VM's memory state once and restore it per r
 
 ## Roadmap
 
-| Phase | Scope | Done when |
+| Phase | Scope | Status |
 |---|---|---|
-| 0. Lab | Debian + libvirt, Packer build of `win11-bare`, manual run of one package via `virsh` and the guest agent | A package installs and uninstalls as SYSTEM in a throwaway overlay |
-| 1. Worker MVP | Python worker, claim/result API in the packager, install → detect → uninstall → detect, exit codes, logs, timeout screenshot, *Test in VM* button, report in UI and README | One click on the result page produces a test report |
-| 2. Agent loop | `test_in_vm` tool, max. two rounds, verified-on info in the result | The agent fixes a wrong detection rule or switch on its own |
-| 3. Dependencies | `win11-runtimes` image, bare vs runtimes comparison, app smoke test with loader-error detection | A missing VC++ runtime is found and listed with evidence |
-| 4. Breadth | Windows 10 image, user-context installs, ARP/service/shortcut diff, faster starts via saved memory state, several workers | Typical packages are tested in under 5 minutes |
-| 5. Optional | Hyper-V backend; end-to-end test in a real Intune test tenant (enrolled VMs, assignment via Graph) as a final check | |
+| 1. Runner foundation | Plugin registry, settings page with admin key, encrypted secrets, generated SSH keys, host-key pinning, PowerShell harness (SYSTEM, 32-bit, detection, uninstall, ARP/service diff, logs), *Run test* on the result page, report in UI and zip, runner type *Windows machine* with reset via URL or SSH command | **done** |
+| 2. Linux VM host | Runner type for Debian + QEMU/KVM: setup script, `ip-vmhost` helper over SSH, Packer images (`win11-bare`, `win11-runtimes`), qcow2 overlays, guest agent, screenshots, parallel slots | next |
+| 3. Agent loop | `test_in_vm` tool, "test automatically" option, max. two rounds, bare vs runtimes comparison to confirm dependencies, app smoke test | planned |
+| 4. Extras | User-context installs, reboots, Windows Sandbox mode (needs a spike), pull-based agent for hosts behind NAT, live console, Hyper-V / Proxmox runner types, end-to-end check in a real Intune test tenant | planned |
 
 ## Open questions
 

@@ -6,3 +6,4 @@ pefile==2024.8.26
 pillow==13.0.0
 cryptography==50.0.2
 anthropic==2.8.0
+asyncssh==2.24.2

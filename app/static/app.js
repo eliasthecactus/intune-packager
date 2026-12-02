@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const sections = ["login", "new-job", "progress", "result", "failed"];
+const sections = ["login", "new-job", "progress", "result", "failed", "settings"];
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* ignore */ } },
@@ -90,6 +90,7 @@ async function boot() {
   $("provider").textContent = cfg.provider;
   $("provider").hidden = false;
   $("logout").hidden = !cfg.auth_required || !cfg.authenticated;
+  $("settings-btn").hidden = cfg.auth_required && !cfg.authenticated;
   $("limit-hint").textContent = `Max. upload ${fmtSize(cfg.max_upload_mb * 1024 * 1024)}`;
   if (!cfg.configured) {
     $("config-error").hidden = false;
@@ -328,6 +329,7 @@ function renderResult(jobId, data) {
     (r.detection_rules || []).forEach((rule, i) => quick.appendChild(quickItem(`Detection rule ${i + 1}`, detectionText(rule))));
   }
   finishResult(jobId, data, ui);
+  if (window.renderTests) window.renderTests(jobId);
 }
 
 const IMPACT = { install_fails: "Installation fails", app_fails: "App does not start", feature_limited: "Some features break" };
@@ -370,6 +372,7 @@ function renderDependencies(deps) {
 
 function renderRemediation(jobId, data) {
   $("deps").hidden = true;
+  $("tests").hidden = true;
   const ui = data.result;
   const r = ui.result || {};
   $("result-title").textContent = r.name || "Remediation";
