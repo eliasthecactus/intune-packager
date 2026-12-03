@@ -5,7 +5,6 @@
 (() => {
   let types = [];
   let runnerCache = [];
-  let returnTo = "new-job";
   let testTimer = null;
   const liveOpen = new Set(); // tests whose live view is open
 
@@ -33,11 +32,11 @@
 
   // ------------------------------------------------------------ settings
   async function openSettings() {
-    const current = sections.find((s) => s !== "settings" && !$(s).hidden);
-    if (current) returnTo = current;
     show("settings");
     await loadSettings();
   }
+  window.openSettings = openSettings;
+  const gotoSettings = () => { location.hash = "settings"; };
 
   async function loadSettings() {
     $("settings-error").hidden = true;
@@ -59,12 +58,6 @@
     renderRunnerList();
   }
 
-  $("settings-btn").addEventListener("click", openSettings);
-  $("settings-close").addEventListener("click", () => {
-    show(returnTo);
-    const jobId = $("download").getAttribute("href")?.match(/jobs\/([0-9a-f]{32})/)?.[1];
-    if (returnTo === "result" && jobId) window.renderTests(jobId);
-  });
   $("runner-add").addEventListener("click", () => renderEditor(null));
 
   $("admin-login").addEventListener("submit", async (e) => {
@@ -329,7 +322,7 @@
 
     if (!picks.length) {
       const p = el("p", { class: "muted small" }, "No test runner is set up yet. A runner installs this package on a Windows machine like Intune would and checks the detection rules. ");
-      p.appendChild(el("button", { type: "button", class: "link", onclick: openSettings }, "Add a runner in Settings"));
+      p.appendChild(el("button", { type: "button", class: "link", onclick: gotoSettings }, "Add a runner in Settings"));
       box.appendChild(p);
     } else if (data.testable) {
       const row = el("div", { class: "row wrap test-start" });

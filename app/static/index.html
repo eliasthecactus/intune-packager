@@ -9,14 +9,28 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
+    <a class="brand" href="#" title="Intune Packager">
       <img src="/static/favicon.svg" alt="" width="28" height="28">
       <span>Intune Packager</span>
-    </div>
+    </a>
+    <nav id="nav" class="nav" aria-label="Main" hidden>
+      <a href="#" class="nav-tab" data-tab="packager" title="Packager">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5Z"/><path d="m3 12.5 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg>
+        <span>Packager</span>
+      </a>
+      <a href="#settings" class="nav-tab" data-tab="settings" title="Settings: test runners">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/></svg>
+        <span>Settings</span>
+      </a>
+    </nav>
     <div class="topbar-right">
-      <span id="provider" class="badge" hidden></span>
-      <button id="settings-btn" class="link" hidden>Settings</button>
-      <button id="logout" class="link" hidden>Sign out</button>
+      <span id="provider" class="badge" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+        <span id="provider-text"></span>
+      </span>
+      <button id="logout" class="icon-btn" type="button" title="Sign out" aria-label="Sign out" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
+      </button>
     </div>
   </header>
 
@@ -140,10 +154,7 @@
 
     <!-- Settings: test runners -->
     <section id="settings" class="card" hidden>
-      <div class="row between">
-        <h1>Test runners</h1>
-        <button id="settings-close" class="link">Back</button>
-      </div>
+      <h1>Test runners</h1>
       <p class="muted">A runner installs a finished package on a real Windows the way Intune does (as SYSTEM or as the
         logged-on user, from a 32-bit process, with restarts when the package asks for one), checks the detection rules,
         uninstalls it and reports back.</p>
