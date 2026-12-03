@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -18,7 +19,7 @@ from typing import Callable
 from . import runners
 from .config import settings
 from .intunewin import _zip_source
-from .runners import RunnerContext, RunnerError
+from .runners import Live, RunnerContext, RunnerError
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -49,6 +50,10 @@ class TestRun:
     origin: str = "user"  # user | agent (the AI tested while packaging)
     fingerprint: str | None = None  # package content + commands + detection that were tested
     listener: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
+    # live view: the latest screenshot of the test machine, taken only while someone watches (watched_until)
+    screen: bytes | None = field(default=None, repr=False, compare=False)
+    screen_time: float | None = None
+    watched_until: float = 0.0
 
     def emit(self, msg: str) -> None:
         self.events.append({"t": round(time.time() - self.created, 1), "msg": msg})
@@ -64,6 +69,7 @@ class TestRun:
             "runner_type": self.runner_type, "image": self.image, "origin": self.origin, "status": self.status, "events": self.events, "error": self.error,
             "result": self.result, "report": self.report, "has_logs": self.has_logs,
             "elapsed": round((self.finished or time.time()) - self.created),
+            "screen_time": self.screen_time if self.status in ("queued", "running") else None,
         }
 
 
@@ -345,8 +351,9 @@ class TestManager:
                 spec = spec or build_spec(job.ui["result"])
                 if run.image:
                     spec["image"] = run.image
+                extra = {"live": Live(run)} if "live" in inspect.signature(plugin.run_test).parameters else {}
                 result = await asyncio.wait_for(
-                    plugin.run_test(ctx, run.id, spec, package, out_dir, run.emit), settings.test_max_minutes * 60)
+                    plugin.run_test(ctx, run.id, spec, package, out_dir, run.emit, **extra), settings.test_max_minutes * 60)
                 run.result = result
                 run.status = "passed" if result.get("passed") else "failed"
                 run.has_logs = (out_dir / "logs.zip").is_file()
@@ -364,6 +371,7 @@ class TestManager:
             finally:
                 package.unlink(missing_ok=True)
                 run.finished = time.time()
+                run.screen = None
         run.report = render_report(run)
         (out_dir / "report.md").write_text(run.report, encoding="utf-8")
         if run.result is not None:

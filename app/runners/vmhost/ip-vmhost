@@ -13,6 +13,7 @@ authorized_keys). Everything that key can do is in SSH_COMMANDS:
   start RUN IMAGE               start the test in the background
   status RUN OFFSET             state and new progress lines
   download RUN FILE             send a result file to stdout
+  screen RUN                    the VM's screen right now as PNG on stdout (live view)
   abort RUN | cleanup RUN
 
 Admin commands, run on the host:
@@ -47,7 +48,7 @@ import time
 import zlib
 from pathlib import Path
 
-VERSION = "2"
+VERSION = "3"
 CONFIG_FILE = os.environ.get("IP_VMHOST_CONFIG", "/etc/ip-vmhost.json")
 DEFAULTS = {
     "data_dir": "/var/lib/ip-vmhost",
@@ -487,6 +488,8 @@ def cmd_status(run: str, offset: str) -> dict:
         st = set_state(run, state="failed", error="the test worker stopped unexpectedly: " + tail.strip())
         current = "failed"
     res = {"state": current, "progress": lines[off:], "next": len(lines), "error": st.get("error")}
+    if current == "running" and st.get("qmp"):
+        res["screen"] = True  # the VM is up, "ip-vmhost screen" can take a picture
     if current not in ACTIVE:
         res["files"] = sorted(p.name for p in (rd / "out").glob("*") if DOWNLOAD_RE.match(p.name)) if (rd / "out").is_dir() else []
         res["guest"] = st.get("guest")
@@ -501,6 +504,33 @@ def cmd_download(run: str, name: str) -> None:
         raise Fail(f"{name} does not exist")
     with open(path, "rb") as f:
         shutil.copyfileobj(f, sys.stdout.buffer, 1 << 20)
+    sys.stdout.buffer.flush()
+
+
+def cmd_screen(run: str) -> None:
+    """Screenshot of a running test VM for the live view, PNG on stdout."""
+    st = state(run)
+    if st.get("state") not in ACTIVE or not st.get("qmp"):
+        raise Fail("no VM is running for this test")
+    target = run_dir(run) / "vm" / f"live-{os.getpid()}.png"
+    try:
+        qmp = Qmp(st["qmp"])
+        try:
+            try:
+                qmp.cmd("screendump", {"filename": str(target), "format": "png"})
+            except ProtocolError:  # QEMU before 7.1: PPM only
+                ppm = target.with_suffix(".ppm")
+                qmp.cmd("screendump", {"filename": str(ppm)})
+                target.write_bytes(ppm_to_png(ppm.read_bytes()))
+                ppm.unlink(missing_ok=True)
+        finally:
+            qmp.close()
+        data = target.read_bytes()
+    except (OSError, ProtocolError, ValueError) as exc:
+        raise Fail(f"screenshot failed: {exc}") from None
+    finally:
+        target.unlink(missing_ok=True)
+    sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
 
 
@@ -531,6 +561,7 @@ SSH_COMMANDS = {
     "start": (2, cmd_start),
     "status": (2, cmd_status),
     "download": (2, cmd_download),
+    "screen": (1, cmd_screen),
     "abort": (1, cmd_abort),
     "cleanup": (1, cmd_cleanup),
     "version": (0, lambda: {"version": VERSION}),
@@ -555,7 +586,7 @@ def ssh_main(command: str | None) -> int:
     try:
         result = fn(*argv[1:])
     except Fail as exc:
-        if argv[0] == "download":
+        if argv[0] in ("download", "screen"):  # binary output: errors go to stderr
             sys.stderr.write(str(exc) + "\n")
         else:
             out({"error": str(exc), **exc.extra})
@@ -992,6 +1023,7 @@ def worker(run: str, image_name: str) -> int:
         vm = Vm(run, image)
         vm.prepare()
         vm.start()
+        set_state(run, qmp=vm.qmp_path)  # for the live view (ip-vmhost screen)
         boot_started = time.monotonic()
         step(run, "Waiting for Windows to boot")
         try:

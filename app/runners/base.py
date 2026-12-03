@@ -7,6 +7,8 @@ from them), what the target needs, how to check the connection and how to run on
 from __future__ import annotations
 
 import re
+import time
+import zipfile
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -79,6 +81,10 @@ class RunnerPlugin(ABC):
     # How the settings page presents setup_script(): intro text (may contain {user}), label, file extension
     setup_info: dict = {"intro": "Run the setup script once on the target. Read it before you run it.",
                         "label": "Setup script", "ext": "txt"}
+    has_setup_script: bool = True
+    # Step 2 on the settings page: how the packager learns to trust the target
+    trust_text: str = ("Check the connection. On first contact the machine's host key is saved; later connections "
+                       "must present the same key.")
 
     # ---------------------------------------------------------------- config
     def split_config(self, values: dict, previous_secrets: dict | None = None) -> tuple[dict, dict, list[str]]:
@@ -140,6 +146,7 @@ class RunnerPlugin(ABC):
             "type": self.type_id, "label": self.label, "description": self.description, "icon": self.icon,
             "requirements": self.requirements, "fields": [f.public() for f in self.fields],
             "uses_ssh_key": self.uses_ssh_key, "setup_info": self.setup_info,
+            "has_setup_script": self.has_setup_script, "trust_text": self.trust_text,
         }
 
     def summary(self, config: dict) -> str:
@@ -157,8 +164,42 @@ class RunnerPlugin(ABC):
 
     @abstractmethod
     async def run_test(self, ctx: RunnerContext, run_id: str, spec: dict, package_zip: Path, out_dir: Path,
-                       emit: Emit) -> dict:
-        """Install, detect, uninstall, detect. Returns the harness result; logs go to out_dir."""
+                       emit: Emit, live: "Live | None" = None) -> dict:
+        """Install, detect, uninstall, detect. Returns the harness result; logs go to out_dir.
+        live: where to put screenshots of the test machine while someone watches the test (optional)."""
+
+
+class Live:
+    """Live view of a running test: the runner offers a screenshot now and then, but only while someone watches."""
+
+    INTERVAL = 10.0  # seconds between screenshots
+
+    def __init__(self, target: Any):
+        self.target = target  # has watched_until, screen, screen_time (the TestRun)
+        self._last = 0.0
+
+    def wanted(self) -> bool:
+        return time.time() < (getattr(self.target, "watched_until", 0) or 0) and time.monotonic() - self._last >= self.INTERVAL
+
+    def tried(self) -> None:
+        """A screenshot attempt that gave nothing (no user logged on yet, ...) also waits for the next interval."""
+        self._last = time.monotonic()
+
+    def put(self, png: bytes) -> None:
+        self._last = time.monotonic()
+        if png[:8] == b"\x89PNG\r\n\x1a\n":
+            self.target.screen = png
+            self.target.screen_time = time.time()
+
+
+def add_screenshots(out_dir: Path, shots: list[str]) -> None:
+    """Screenshots go into logs.zip, so the existing download and the job zip contain them."""
+    with zipfile.ZipFile(out_dir / "logs.zip", "a", zipfile.ZIP_STORED) as zf:
+        present = set(zf.namelist())
+        for name in shots:
+            if f"screenshots/{name}" not in present:
+                zf.write(out_dir / name, f"screenshots/{name}")
+            (out_dir / name).unlink(missing_ok=True)
 
 
 SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{4,64}$")

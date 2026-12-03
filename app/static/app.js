@@ -91,9 +91,38 @@ document.querySelector(".mode-switch").addEventListener("keydown", (e) => {
 });
 setMode(mode);
 
+// Two tabs: the packager (whichever of its views is current) and the settings. A packager view that changes
+// while the settings are open (a job finishes) is remembered and shown when the user comes back.
+let activeTab = "packager";
+let packagerView = "new-job";
 function show(id) {
-  sections.forEach((s) => { $(s).hidden = s !== id; });
+  if (id === "settings") activeTab = "settings";
+  else if (id !== "login") packagerView = id;
+  const target = id === "login" ? "login" : activeTab === "settings" ? "settings" : id;
+  sections.forEach((s) => { $(s).hidden = s !== target; });
+  $("nav").hidden = target === "login";
+  document.querySelectorAll(".nav-tab").forEach((a) => {
+    if (a.dataset.tab === (target === "settings" ? "settings" : "packager")) a.setAttribute("aria-current", "page");
+    else a.removeAttribute("aria-current");
+  });
 }
+
+function goPackager() {
+  const fromSettings = activeTab === "settings";
+  activeTab = "packager";
+  show(packagerView);
+  if (!fromSettings || !cfg) return;
+  loadAutotest(); // runners may have been added or checked
+  const jobId = $("download").getAttribute("href")?.match(/jobs\/([0-9a-f]{32})/)?.[1];
+  if (packagerView === "result" && jobId && window.renderTests) window.renderTests(jobId);
+}
+
+function route() {
+  if (!cfg || (cfg.auth_required && !cfg.authenticated)) return;
+  if (location.hash === "#settings" && window.openSettings) window.openSettings();
+  else goPackager();
+}
+window.addEventListener("hashchange", route);
 
 function fmtSize(n) {
   const u = ["B", "KB", "MB", "GB"];
@@ -120,10 +149,10 @@ async function api(path, opts = {}) {
 // ------------------------------------------------------------------ boot
 async function boot() {
   cfg = await (await fetch("/api/config", { credentials: "same-origin" })).json();
-  $("provider").textContent = cfg.provider;
+  $("provider-text").textContent = cfg.provider;
+  $("provider").title = `AI: ${cfg.provider}`;
   $("provider").hidden = false;
   $("logout").hidden = !cfg.auth_required || !cfg.authenticated;
-  $("settings-btn").hidden = cfg.auth_required && !cfg.authenticated;
   $("limit-hint").textContent = `Max. upload ${fmtSize(cfg.max_upload_mb * 1024 * 1024)}`;
   if (!cfg.configured) {
     $("config-error").hidden = false;
@@ -132,8 +161,9 @@ async function boot() {
   if (cfg.auth_required && !cfg.authenticated) { show("login"); $("login-key").focus(); return; }
   loadAutotest();
   const jobId = store.get("jobId");
-  if (jobId) { startPolling(jobId); return; }
-  show("new-job");
+  if (jobId) startPolling(jobId);
+  else show("new-job");
+  if (location.hash === "#settings") route();
 }
 
 $("login-form").addEventListener("submit", async (e) => {
@@ -280,6 +310,8 @@ function startPolling(jobId) {
   eventCount = 0;
   allEvents = [];
   $("events").innerHTML = "";
+  $("working-live").innerHTML = "";
+  $("working-live").hidden = true;
   show("progress");
   clearTimeout(pollTimer);
   poll(jobId);
@@ -300,6 +332,7 @@ async function poll(jobId) {
   $("elapsed").textContent = fmtTime(data.elapsed);
   if (data.status === "done") { renderResult(jobId, data); return; }
   if (data.status === "failed") { renderFailed(data); return; }
+  if (window.renderWorkingLive) window.renderWorkingLive(jobId);
   pollTimer = setTimeout(() => poll(jobId), 1500);
 }
 

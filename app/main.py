@@ -32,6 +32,7 @@ ADMIN_COOKIE = "ip_admin"
 manager: JobManager | None = None
 store: Store | None = None
 tests: TestManager | None = None
+LIVE_WATCH_SECONDS = 20  # the live view keeps the runner taking screenshots this long after the last look
 _failed_logins: dict[str, list[float]] = {}
 
 
@@ -459,10 +460,28 @@ async def start_test(request: Request, job_id: str):
 
 
 @app.get("/api/jobs/{job_id}/tests")
-async def list_tests(request: Request, job_id: str):
+async def list_tests(request: Request, job_id: str, watch: str = ""):
     job = _job(request, job_id)
+    watched = set(watch.split(",")) if watch else set()
+    for t in job.tests:  # the page shows the live view of these tests: keep taking screenshots
+        if t.id in watched and t.status in ("queued", "running"):
+            t.watched_until = time.time() + LIVE_WATCH_SECONDS
     return {"testable": check_testable(job) is None, "reason": check_testable(job),
             "tests": [t.public() for t in job.tests]}
+
+
+@app.get("/api/jobs/{job_id}/tests/{test_id}/screen")
+async def test_screen(request: Request, job_id: str, test_id: str):
+    """The latest screenshot of a running test (live view). Asking for it keeps the runner taking screenshots."""
+    job = _job(request, job_id)
+    run = next((t for t in job.tests if t.id == test_id), None)
+    if not run:
+        raise HTTPException(404, "No such test")
+    if run.status in ("queued", "running"):
+        run.watched_until = time.time() + LIVE_WATCH_SECONDS
+    if not run.screen:
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+    return Response(run.screen, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
 
 
 @app.get("/api/jobs/{job_id}/tests/{test_id}/logs")

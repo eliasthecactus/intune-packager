@@ -8,7 +8,8 @@ from __future__ import annotations
 import logging
 from importlib.metadata import entry_points
 
-from .base import CheckResult, Field, RunnerContext, RunnerError, RunnerPlugin
+from .base import CheckResult, Field, Live, RunnerContext, RunnerError, RunnerPlugin, add_screenshots
+from .proxmox import ProxmoxRunner
 from .vmhost import VmHostRunner
 from .windows import WindowsMachineRunner
 
@@ -38,6 +39,8 @@ def _load_external() -> None:
 
 register(WindowsMachineRunner())
 register(VmHostRunner())
+register(ProxmoxRunner())
 _load_external()
 
-__all__ = ["CheckResult", "Field", "PLUGINS", "RunnerContext", "RunnerError", "RunnerPlugin", "get", "register"]
+__all__ = ["CheckResult", "Field", "Live", "PLUGINS", "RunnerContext", "RunnerError", "RunnerPlugin", "add_screenshots", "get",
+           "register"]

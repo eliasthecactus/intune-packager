@@ -11,6 +11,7 @@
       abort    (admin, over SSH)   stop the task and the install processes
       cleanup  (admin, over SSH)   remove the task, the unpacked content and the run folder
       user-step (the logged-on user) one part of a user-context test, started by "run" as a task
+      screenshot (admin/SYSTEM)  PNG of the logged-on user's desktop for the live view (-Inline: as base64)
 
     Fidelity to Intune: commands run as SYSTEM in session 0, started from 32-bit cmd.exe in the
     package folder, so "powershell.exe" is the 32-bit one and System32/HKLM\SOFTWARE are redirected,
@@ -22,10 +23,11 @@
     installer does by itself is noticed the same way.
 #>
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('start', 'run', 'status', 'abort', 'cleanup', 'user-step')][string]$Action,
+    [Parameter(Mandatory = $true)][ValidateSet('start', 'run', 'status', 'abort', 'cleanup', 'user-step', 'screenshot')][string]$Action,
     [Parameter(Mandatory = $true)][string]$RunDir,
     [int]$Offset = 0,
-    [ValidatePattern('^[a-z0-9-]{0,40}$')][string]$Part = ''
+    [ValidatePattern('^[a-z0-9-]{0,40}$')][string]$Part = '',
+    [switch]$Inline
 )
 
 $ErrorActionPreference = 'Stop'
@@ -476,7 +478,8 @@ function Invoke-UserPart([string]$Name, [int]$Minutes) {
     $task = "User-$RunId-$Name"
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $arg = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Action user-step -RunDir `"$RunDir`" -Part $Name"
-    $taskAction = New-ScheduledTaskAction -Execute $ps -Argument $arg -WorkingDirectory $ContentDir
+    $cwd = if (Test-Path $ContentDir) { $ContentDir } else { $UserDir }
+    $taskAction = New-ScheduledTaskAction -Execute $ps -Argument $arg -WorkingDirectory $cwd
     $principal = New-ScheduledTaskPrincipal -UserId $script:User.name -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes ($Minutes + 10)) -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
@@ -786,12 +789,39 @@ switch ($Action) {
                 '^uninstall$' { $r = Invoke-TestCommand ([string]$spec.uninstall_command) $minutes }
                 '^detect-' { $r = Test-Detection $spec.detection_rules }
                 '^smoke$' { $r = Invoke-SmokeTest $spec.smoke_test }
+                '^screen$' {
+                    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+                    $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+                    $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+                    $g = [System.Drawing.Graphics]::FromImage($bmp)
+                    $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+                    $file = Join-Path $UserDir 'screen.png'
+                    $bmp.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+                    $g.Dispose(); $bmp.Dispose()
+                    $r = [ordered]@{ file = $file; width = $b.Width; height = $b.Height }
+                }
                 default { throw "unknown part '$Part'" }
             }
         }
         catch { $r = [ordered]@{ error = "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" } }
         Write-Json "$out.tmp" $r
         Move-Item -LiteralPath "$out.tmp" -Destination $out -Force
+    }
+    'screenshot' {
+        # The SYSTEM account cannot see the console, so a task in the logged-on user's session takes the picture.
+        # Only while a test runs: its task folder and run folder exist.
+        $u = Get-LoggedOnUser
+        if (-not $u) { Out-Json ([ordered]@{ ok = $false; reason = 'no user logged on' }); return }
+        if (-not (Test-Path $RunDir)) { Out-Json ([ordered]@{ ok = $false; reason = 'no test running' }); return }
+        $script:User = $u
+        if (-not (Test-Path $UserDir)) { Grant-UserAccess $u }
+        try {
+            $r = Invoke-UserPart 'screen' 1
+            $out = [ordered]@{ ok = $true; file = $r.file; width = $r.width; height = $r.height }
+            if ($Inline) { $out.png_base64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($r.file)) }
+            Out-Json $out
+        }
+        catch { Out-Json ([ordered]@{ ok = $false; reason = $_.Exception.Message }) }
     }
     'status' {
         $state = Get-State
