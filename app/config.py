@@ -74,6 +74,7 @@ class Settings:
     # Encrypts runner secrets (SSH keys, tokens) at rest. Empty = a key file in DATA_DIR is created.
     secret_key: str | None = field(default_factory=lambda: _env("SECRET_KEY"))
     test_max_minutes: int = field(default_factory=lambda: _int("TEST_MAX_MINUTES", 180))
+    agent_max_tests: int = field(default_factory=lambda: _int("AGENT_MAX_TESTS", 3))
 
     def provider_summary(self) -> str:
         if self.llm_provider == "openrouter":

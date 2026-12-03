@@ -181,6 +181,9 @@ summary { cursor: pointer; font-weight: 600; }
 }
 
 .check { display: flex; gap: 10px; align-items: flex-start; cursor: pointer; }
+.autotest .row { gap: 8px; }
+.autotest select { max-width: 100%; }
+.autotest p { margin: 6px 0 0; }
 .check input { margin-top: 4px; }
 
 .deps { border-radius: 10px; padding: 12px 14px; margin-bottom: 14px; border: 1px solid var(--border); }

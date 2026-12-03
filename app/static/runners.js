@@ -370,7 +370,7 @@
     const [label, cls] = STATUS[t.status] || [t.status, ""];
     const card = el("div", { class: "test-card" });
     const running = t.status === "queued" || t.status === "running";
-    card.innerHTML = `<div class="row between"><strong>Test ${t.number} on ${esc(t.runner_name)}${t.image ? " · " + esc(t.image) : ""}</strong>
+    card.innerHTML = `<div class="row between"><strong>Test ${t.number}${t.origin === "agent" ? " by the AI" : ""} on ${esc(t.runner_name)}${t.image ? " · " + esc(t.image) : ""}</strong>
       <span class="pill ${cls}">${running ? '<span class="spinner"></span>' : ""}${label} · ${fmtTime(t.elapsed)}</span></div>`;
     if (running) {
       const ol = el("ol", { class: "events" });

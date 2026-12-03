@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import json
 import logging
 import re
@@ -11,6 +13,7 @@ import uuid
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from . import runners
 from .config import settings
@@ -43,14 +46,22 @@ class TestRun:
     report: str | None = None
     has_logs: bool = False
     image: str | None = None  # VM image, for runners that have several
+    origin: str = "user"  # user | agent (the AI tested while packaging)
+    fingerprint: str | None = None  # package content + commands + detection that were tested
+    listener: Callable[[str], None] | None = field(default=None, repr=False, compare=False)
 
     def emit(self, msg: str) -> None:
         self.events.append({"t": round(time.time() - self.created, 1), "msg": msg})
+        if self.listener:
+            try:
+                self.listener(msg)
+            except Exception:  # progress display must never break a test
+                log.exception("test listener failed")
 
     def public(self) -> dict:
         return {
             "id": self.id, "number": self.number, "runner_id": self.runner_id, "runner_name": self.runner_name,
-            "runner_type": self.runner_type, "image": self.image, "status": self.status, "events": self.events, "error": self.error,
+            "runner_type": self.runner_type, "image": self.image, "origin": self.origin, "status": self.status, "events": self.events, "error": self.error,
             "result": self.result, "report": self.report, "has_logs": self.has_logs,
             "elapsed": round((self.finished or time.time()) - self.created),
         }
@@ -58,7 +69,7 @@ class TestRun:
 
 def build_spec(result: dict) -> dict:
     """The part of the agent's result the harness needs."""
-    return {
+    spec = {
         "app": (result.get("app") or {}).get("name"),
         "version": (result.get("app") or {}).get("version"),
         "setup_file": result.get("setup_file"),
@@ -69,6 +80,83 @@ def build_spec(result: dict) -> dict:
         "return_codes": result.get("return_codes") or DEFAULT_CODES,
         "detection_rules": result.get("detection_rules") or [],
     }
+    if result.get("main_executable"):
+        spec["smoke_test"] = {"path": result["main_executable"], "seconds": int(result.get("smoke_test_seconds") or 15)}
+    return spec
+
+
+FINGERPRINT_KEYS = ("setup_file", "install_command", "uninstall_command", "install_behavior", "max_install_minutes",
+                    "return_codes", "detection_rules")
+
+
+def fingerprint(source: Path, spec: dict) -> str:
+    """Identifies what was tested: the package files (name, size, mtime) and everything Intune uses to install
+    and detect it. Cosmetic fields (name, version, notes) do not count."""
+    h = hashlib.sha256(json.dumps({k: spec.get(k) for k in FINGERPRINT_KEYS}, sort_keys=True).encode())
+    for p in sorted(source.rglob("*")):
+        if p.is_file():
+            st = p.stat()
+            h.update(f"{p.relative_to(source).as_posix()}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+    return h.hexdigest()[:24]
+
+
+LOG_HINT = re.compile(r"error|fail|exception|denied|not found|return value 3|exit code|1603|rollback|cannot|unable", re.I)
+
+
+def _decode(data: bytes) -> str:
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or (len(data) > 3 and data[1:2] == b"\0" and data[3:4] == b"\0"):
+        return data.decode("utf-16", "replace")
+    return data.decode("utf-8-sig", "replace")
+
+
+def log_excerpts(logs_zip: Path, budget: int = 6000) -> str:
+    """The interesting lines of the collected logs, for the AI (errors with context, plus each log's end)."""
+    if not logs_zip.is_file():
+        return ""
+    try:
+        zf = zipfile.ZipFile(logs_zip)
+    except zipfile.BadZipFile:
+        return ""
+    with zf:
+        names = [n for n in zf.namelist() if n.lower().endswith((".log", ".txt")) and not n.startswith("screenshots/")]
+        names.sort(key=lambda n: (not re.search(r"install|setup|msi", n, re.I), -zf.getinfo(n).file_size))
+        parts: list[str] = []
+        per_file = max(800, budget // max(1, min(len(names), 4)))
+        for name in names[:4]:
+            lines = _decode(zf.read(name)[:4 << 20]).splitlines()
+            keep: list[int] = []
+            for i, line in enumerate(lines):
+                if LOG_HINT.search(line):
+                    keep += [i - 1, i, i + 1]
+            keep += list(range(max(0, len(lines) - 12), len(lines)))
+            picked, last = [], -2
+            for i in sorted(set(k for k in keep if 0 <= k < len(lines))):
+                if i != last + 1:
+                    picked.append("...")
+                picked.append(lines[i][:300])
+                last = i
+            text = "\n".join(picked)
+            parts.append(f"== {name} ({len(lines)} lines) ==\n" + (text[-per_file:] if len(text) > per_file else text))
+        return "\n".join(parts)[:budget]
+
+
+def agent_summary(run: TestRun, logs_zip: Path | None = None) -> str:
+    """What the AI gets back from test_package."""
+    head = f"Test {run.number} on {run.runner_name}" + (f", image {run.image}" if run.image else "")
+    if run.status == "error":
+        return f"{head}: the test could not run: {run.error}"
+    r = dict(run.result or {})
+    for key in ("logs", "started", "finished", "harness_version", "screenshots"):
+        r.pop(key, None)
+    for key in ("detection_before", "detection_after_uninstall"):
+        if isinstance(r.get(key), dict) and not r[key].get("detected"):
+            r[key] = {"detected": False}
+    verdict = "PASSED" if run.status == "passed" else "FAILED"
+    text = f"{head}: {verdict}\n{json.dumps(r, ensure_ascii=False, indent=1)[:9000]}"
+    excerpts = log_excerpts(logs_zip) if logs_zip else ""
+    if excerpts:
+        text += "\n\nLog excerpts (errors with context and the end of each log):\n" + excerpts
+    return text
 
 
 def check_testable(job) -> str | None:
@@ -168,6 +256,11 @@ class TestManager:
             self._sems[runner_id] = asyncio.Semaphore(max(1, slots))
         return self._sems[runner_id]
 
+    def runner_choice(self, runner_id: str) -> tuple[dict, object] | None:
+        runner = self.store.get_runner(runner_id) if runner_id else None
+        plugin = runners.get(runner["type"]) if runner else None
+        return (runner, plugin) if plugin else None
+
     def start(self, job, runner_id: str, image: str | None = None) -> TestRun:
         problem = check_testable(job)
         if problem:
@@ -188,7 +281,34 @@ class TestManager:
         task.add_done_callback(self._tasks.discard)
         return run
 
-    async def _run(self, job, run: TestRun) -> None:
+    async def run_for_agent(self, job, runner_id: str, image: str | None, spec: dict,
+                            listener: Callable[[str], None] | None = None) -> TestRun:
+        """A test the AI starts while packaging: the current source/ with the AI's draft. Waits for the end."""
+        runner = self.store.get_runner(runner_id)
+        if not runner or not runners.get(runner["type"]):
+            raise ValueError("The test runner of this job is no longer available")
+        run = TestRun(id=uuid.uuid4().hex[:16], job_id=job.id, runner_id=runner["id"], runner_name=runner["name"],
+                      runner_type=runner["type"], number=len(job.tests) + 1, image=image or None, origin="agent",
+                      fingerprint=fingerprint(job.dir / "source", spec), listener=listener)
+        run.emit(f"Started by the AI on {runner['name']}" + (f" ({image})" if image else ""))
+        job.tests.append(run)
+        await self._run(job, run, dict(spec))
+        return run
+
+    def add_finished_to_zip(self, job) -> None:
+        """Tests that ran before the zip existed (the AI's tests) are added once it is built."""
+        for run in job.tests:
+            if run.finished:
+                try:
+                    self._add_to_zip(job, run, self.run_dir(job, run))
+                except Exception:
+                    log.exception("could not add test %s to the zip", run.id)
+
+    @staticmethod
+    def run_dir(job, run: TestRun) -> Path:
+        return job.dir / "tests" / f"{run.number:02d}-{run.id}"
+
+    async def _run(self, job, run: TestRun, spec: dict | None = None) -> None:
         runner = self.store.get_runner(run.runner_id, with_secrets=True)
         plugin = runners.get(run.runner_type) if runner else None
         if not runner or not plugin:
@@ -207,7 +327,7 @@ class TestManager:
                 run.emit("Preparing the package content")
                 await asyncio.to_thread(_zip_source, job.dir / "source", package)
                 ctx = RunnerContext(runner, lambda keys: self.store.update_runner(run.runner_id, host_keys=keys))
-                spec = build_spec(job.ui["result"])
+                spec = spec or build_spec(job.ui["result"])
                 if run.image:
                     spec["image"] = run.image
                 result = await asyncio.wait_for(
@@ -252,4 +372,76 @@ class TestManager:
                     zf.write(p, f"{prefix}/{name}", compress_type=zipfile.ZIP_STORED if name.endswith(".zip") else zipfile.ZIP_DEFLATED)
 
     def logs_path(self, job, run: TestRun) -> Path:
-        return job.dir / "tests" / f"{run.number:02d}-{run.id}" / "logs.zip"
+        return self.run_dir(job, run) / "logs.zip"
+
+
+def verification(job, result: dict) -> dict | None:
+    """How the final package relates to the AI's tests: tested as delivered (passed/failed) or changed afterwards."""
+    runs = [t for t in job.tests if t.origin == "agent"]
+    if not runs:
+        return None
+    done = [t for t in runs if t.status in ("passed", "failed")]
+    if not done:
+        return {"status": "error", "message": runs[-1].error or "The test could not run"}
+    fp = fingerprint(job.dir / "source", build_spec(result))
+    matching = [t for t in done if t.fingerprint == fp]
+    if not matching:
+        last = done[-1]
+        return {"status": "changed", "test": last.number, "test_status": last.status,
+                "runs": [_run_ref(t) for t in done]}
+    final = matching[-1]
+    return {"status": final.status, "test": final.number, "runner": final.runner_name, "image": final.image,
+            "issues": list((final.result or {}).get("issues") or [])[:5], "runs": [_run_ref(t) for t in matching]}
+
+
+def _run_ref(t: TestRun) -> dict:
+    return {"number": t.number, "status": t.status, "runner": t.runner_name, "image": t.image}
+
+
+PROGRESS_PREFIXES = ("Creating a fresh VM", "Windows is up", "Installing", "Install finished", "Starting the app", "App start",
+                     "Uninstalling", "Uninstall finished", "Error", "VM host busy", "Waiting for the runner")
+
+
+class AgentTester:
+    """Lets the packaging agent test its draft on the runner the user chose for the job."""
+
+    def __init__(self, manager: TestManager, job, runner: dict, image: str | None, max_runs: int):
+        self.manager = manager
+        self.job = job
+        self.runner_id = runner["id"]
+        self.label = runner["name"]
+        caps = (runner.get("status") or {}).get("capabilities") or {}
+        self.images = [{"name": i.get("name"), "description": i.get("description") or ""}
+                       for i in caps.get("images") or [] if isinstance(i, dict) and i.get("name")]
+        names = [i["name"] for i in self.images]
+        configured = (runner.get("config") or {}).get("image")
+        self.default_image = image if image in names else configured if configured in names else (names[0] if names else None)
+        self.max_runs = max(0, max_runs)
+
+    @classmethod
+    def for_job(cls, manager: TestManager | None, job, max_runs: int) -> "AgentTester | None":
+        if manager is None or not getattr(job, "test_runner_id", None):
+            return None
+        choice = manager.runner_choice(job.test_runner_id)
+        if not choice:
+            job.emit("step", "The test runner chosen for this job is no longer available, packaging without tests")
+            return None
+        return cls(manager, job, choice[0], getattr(job, "test_image", None), max_runs)
+
+    async def run(self, draft: dict, image: str | None, progress) -> tuple[str, str]:
+        spec = build_spec(draft)
+        if image:
+            spec["image"] = image
+        def relay(msg: str) -> None:
+            if msg.startswith(PROGRESS_PREFIXES):
+                progress(msg[:200])
+
+        try:
+            run = await self.manager.run_for_agent(self.job, self.runner_id, image, spec, relay)
+        except ValueError as exc:
+            return f"The test could not run: {exc}", "error"
+        run.listener = None
+        return agent_summary(run, self.manager.logs_path(self.job, run)), run.status
+
+    def verification(self, result: dict) -> dict | None:
+        return verification(self.job, result)

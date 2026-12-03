@@ -116,6 +116,68 @@ function Get-CodeType($Code, $Codes) {
 
 function Test-Ok([string]$Type) { return @('success', 'softReboot', 'hardReboot') -contains $Type }
 
+# ------------------------------------------------------------------ app start
+function Get-LoaderError($Code) {
+    # Exit codes of a process that could not load: missing DLLs, missing .NET, wrong architecture
+    if ($null -eq $Code) { return $null }
+    $i = [int64]$Code
+    if ($i -lt 0) { $i += 4294967296 }
+    switch ('0x{0:X8}' -f $i) {
+        '0xC0000135' { return 'a required DLL was not found (STATUS_DLL_NOT_FOUND), usually a missing runtime such as the Visual C++ Redistributable' }
+        '0xC06D007E' { return 'a delay-loaded DLL was not found, usually a missing runtime' }
+        '0xC0000139' { return 'an entry point was not found in a DLL (STATUS_ENTRYPOINT_NOT_FOUND), the installed runtime is probably too old' }
+        '0xC000007B' { return 'invalid image format (STATUS_INVALID_IMAGE_FORMAT), a 32/64-bit mismatch of the app and one of its DLLs' }
+        '0xC0000142' { return 'a DLL failed to initialise (STATUS_DLL_INIT_FAILED)' }
+        '0xC0150002' { return 'side-by-side configuration error (STATUS_SXS_CANT_GEN_ACTCTX), usually a missing Visual C++ runtime' }
+        '0x80008096' { return '.NET: the required framework is not installed (FrameworkMissingFailure)' }
+        '0x80008083' { return '.NET: the .NET host is missing (CoreHostLibMissingFailure), .NET is not installed' }
+        '0x80008081' { return '.NET: the .NET host failed (InvalidArgFailure)' }
+        default { return $null }
+    }
+}
+
+function Get-LoaderEvents([datetime]$Since) {
+    # "The code execution cannot proceed because X.dll was not found" ends up as an Application Popup event,
+    # also when the dialog would appear on the hidden session 0 desktop.
+    $events = @()
+    $events += @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Application Popup'; StartTime = $Since } -ErrorAction SilentlyContinue)
+    $events += @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'SideBySide', 'Application Error', '.NET Runtime'; Level = 1, 2; StartTime = $Since } -ErrorAction SilentlyContinue)
+    return @($events | Where-Object { $null -ne $_ } | Select-Object -First 5 |
+            ForEach-Object { "$($_.ProviderName): " + (Tail (($_.Message -replace '\s+', ' ').Trim()) 400) })
+}
+
+function Invoke-SmokeTest($Smoke) {
+    # Starts the installed app for a few seconds as SYSTEM and looks for loader errors
+    $path = [Environment]::ExpandEnvironmentVariables([string]$Smoke.path)
+    $seconds = 15
+    if ($Smoke.seconds) { $seconds = [Math]::Min(120, [Math]::Max(3, [int]$Smoke.seconds)) }
+    $r = [ordered]@{ path = $path; started = $false; ok = $false; still_running = $false; ran_s = 0; exit_code = $null; problem = $null; loader_events = @() }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $r.problem = 'the file does not exist after the install'; return $r }
+    $since = (Get-Date).AddSeconds(-2)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $path
+    $psi.Arguments = [string]$Smoke.arguments
+    $psi.WorkingDirectory = Split-Path -Parent $path
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try { $p = [Diagnostics.Process]::Start($psi); $r.started = $true }
+    catch { $r.problem = "could not start: $($_.Exception.Message)"; return $r }
+    if ($p.WaitForExit($seconds * 1000)) {
+        $r.exit_code = $p.ExitCode
+        $r.problem = Get-LoaderError $p.ExitCode
+    }
+    else {
+        $r.still_running = $true
+        Stop-Tree $p.Id
+    }
+    $r.ran_s = [int]$sw.Elapsed.TotalSeconds
+    Start-Sleep -Seconds 2  # give the event log a moment
+    $r.loader_events = @(Get-LoaderEvents $since)
+    $r.ok = (-not $r.problem) -and ($r.loader_events.Count -eq 0)
+    return $r
+}
+
 # ------------------------------------------------------------------ detection
 function ConvertTo-Version([string]$Text) {
     $parts = @(($Text -replace '[^0-9.]', '').Split('.') | Where-Object { $_ -ne '' } | Select-Object -First 4)
@@ -337,7 +399,7 @@ function Invoke-Run {
     $os = Get-CimInstance Win32_OperatingSystem
     $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     $result = [ordered]@{
-        harness_version = 1; started = $started.ToString('o'); computer = $env:COMPUTERNAME
+        harness_version = 2; started = $started.ToString('o'); computer = $env:COMPUTERNAME
         os = "$($os.Caption) $($cv.DisplayVersion) (build $($cv.CurrentBuild).$($cv.UBR))"
         issues = @(); notes = @()
     }
@@ -376,6 +438,19 @@ function Invoke-Run {
     $result.detection_after_install = Test-Detection $spec.detection_rules
     if (-not $result.detection_after_install.detected) {
         $result.issues += 'The detection rules do not detect the app after the install. Intune would report the install as failed.'
+    }
+    if ($spec.smoke_test -and $spec.smoke_test.path -and $result.detection_after_install.detected) {
+        Step "Starting the app as SYSTEM for a few seconds: $($spec.smoke_test.path)"
+        $smoke = Invoke-SmokeTest $spec.smoke_test
+        $result.smoke_test = $smoke
+        if (-not $smoke.ok) {
+            $why = @($smoke.problem) + @($smoke.loader_events) | Where-Object { $_ }
+            $result.issues += 'The app does not start properly: ' + ($why -join ' | ')
+        }
+        elseif (-not $smoke.still_running) {
+            $result.notes += "The app exited by itself after $($smoke.ran_s) s with exit code $($smoke.exit_code) (no loader error)."
+        }
+        Step $(if ($smoke.ok) { "App start: OK ($(if ($smoke.still_running) { 'still running' } else { "exit $($smoke.exit_code)" }) after $($smoke.ran_s) s)" } else { "App start failed: $($smoke.problem)" })
     }
     $mid = Get-Snapshot
     $result.changes_after_install = Compare-Snapshots $before $mid
@@ -433,7 +508,7 @@ switch ($Action) {
         catch {
             $msg = "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
             Step "Test harness error: $msg"
-            Write-Json $ResultFile ([ordered]@{ harness_version = 1; passed = $false; error = $msg; issues = @("Test harness error: $msg") })
+            Write-Json $ResultFile ([ordered]@{ harness_version = 2; passed = $false; error = $msg; issues = @("Test harness error: $msg") })
             Set-State 'failed'
         }
     }

@@ -194,6 +194,7 @@ addresses are blocked (SSRF protection) unless `ALLOW_PRIVATE_URLS=true`.
 | `DOWNLOAD_MAX_MB` | 2048 | Max. size of files the AI downloads |
 | `MAX_CONCURRENT_JOBS` | 2 | Further jobs wait in a queue |
 | `AGENT_MAX_STEPS` | 60 | AI tool-call rounds per job |
+| `AGENT_MAX_TESTS` | 3 | Test runs the AI may start per job (*Test while packaging*) |
 | `JOB_TTL_HOURS` | 24 | Results are deleted afterwards |
 | `DATA_DIR` | `./data` (`/data` in Docker) | Job storage, runner settings (`packager.db`) |
 | `ADMIN_KEY` | empty | Key for the settings page (test runners). Empty = the access key is enough |
@@ -223,12 +224,17 @@ the zip. Runners are plugins. Built in:
   away afterwards, several tests can run in parallel, and users can pick the image (e.g. `win11-bare` or
   `win11-runtimes`). Images are built with the Packer template in [vmhost/packer](vmhost/packer).
 
+With **Test while packaging** on the upload form, the AI tests the package itself before it finishes: it reads
+the result, fixes what failed and tests again (max. `AGENT_MAX_TESTS` runs). It also starts the app briefly to
+catch missing DLLs or runtimes, and with a bare and a runtimes image it can confirm dependencies. The README says
+whether exactly the delivered package passed.
+
 See [docs/test-runners.md](docs/test-runners.md).
 
 ## Roadmap
 
-- **Agent loop**: let the AI test its own package and fix it, and confirm dependencies on a bare image.
-  See the [concept and roadmap](docs/vm-test-worker.md).
+- **Extras for the test runners**: user-context installs, reboots, Windows Sandbox, a pull-based agent for hosts
+  behind NAT, Hyper-V / Proxmox runners. See the [concept and roadmap](docs/vm-test-worker.md).
 
 ## License
 

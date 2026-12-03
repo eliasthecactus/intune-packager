@@ -179,6 +179,33 @@ Options: `--memory` (MB, default 4096), `--cpus` (2), `--disk-bus sata|virtio` (
   install is usually not visible; the report lists the processes that were still running instead.
 - x64 Windows only, no ARM64.
 
+## AI tests while packaging
+
+On the upload form, *Test while packaging* picks a runner (and an image, if the runner has several). The AI then
+gets a `test_package` tool and must test the package before it may finish:
+
+1. It writes the package and calls `test_package` with the commands, detection rules and return codes it will
+   deliver. The test is the same one as *Run test* on the result page; the progress shows in the activity log.
+2. The AI gets the result and short log excerpts back (install exit code, detection, uninstall, leftovers, the
+   smoke test). When something fails, it fixes the package and tests again.
+3. At most `AGENT_MAX_TESTS` runs per job (default 3). A test takes a few minutes, mostly the Windows boot.
+
+**Smoke test**: when the AI names the app's main executable (`main_executable`), the harness starts it after the
+install as SYSTEM for a few seconds (default 15, max. 120). It reports whether the process stayed up, its exit
+code and loader errors: missing DLLs (`0xC0000135`), missing .NET (`0x80008096` etc.) and the *Application Popup*
+events Windows logs for them. An app that exits by itself is only noted, not a failure.
+
+**Dependencies**: with a bare and a runtimes image, the AI can test the same package on both. A failure on the
+bare image and a pass on the runtimes image confirms a missing runtime; the AI lists it under *Dependencies* with
+both tests as evidence instead of bundling it (unless *Bundle prerequisites* is on).
+
+**Verification**: the README and the result page show the outcome of the last AI test, but only if it tested
+exactly the delivered package (a fingerprint over the commands, detection rules, return codes and the files in the
+package). If the AI changed anything after its last test, the README says the delivered version is not tested.
+The reports of all AI tests are in the zip under `tests/`.
+
+Install behavior *User* cannot be tested yet; the AI is not asked to test such packages.
+
 ## Writing a runner plugin
 
 A runner type is a subclass of `app.runners.RunnerPlugin`: it declares its form fields (the settings page builds
