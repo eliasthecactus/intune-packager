@@ -71,6 +71,11 @@ def test_check_lists_templates_and_problems(tmp_path: Path, fake):
     plugin, _store, _r, ctx = _runner(tmp_path / "x", token_secret="wrong")
     res = asyncio.run(plugin.check(ctx()))
     assert not res.online and "rejected the API token" in res.message
+    (tmp_path / "y").mkdir()
+    plugin, _store, _r, ctx = _runner(tmp_path / "y", token_secret="")  # saved without secret to get the setup script
+    assert "PVE_USER='ipr-packager@pve'" in plugin.setup_script(ctx())
+    res = asyncio.run(plugin.check(ctx()))
+    assert not res.online and "No API token secret yet" in res.message
 
 
 def test_full_run_through_manager(tmp_path: Path, fake):

@@ -180,6 +180,9 @@ class Api:
             if not pem:
                 raise RunnerError("The Proxmox certificate is not pinned yet: check the runner connection first.")
             verify = pinned_context(pem)
+        if not ctx.value("token_secret"):
+            raise RunnerError("No API token secret yet: run the setup script (below the settings), then paste the "
+                              "secret it prints into the runner settings.")
         auth = f"PVEAPIToken={ctx.value('token_id')}={ctx.value('token_secret')}"
         self.client = httpx.AsyncClient(headers={"Authorization": auth}, verify=verify, timeout=60, transport=TRANSPORT)
 
@@ -293,7 +296,8 @@ class ProxmoxRunner(RunnerPlugin):
         Field("api_url", "API URL", placeholder="https://pve01.lab.local:8006", required=True, group="Connection"),
         Field("token_id", "API token ID", default="ipr-packager@pve!packager", required=True, group="Connection",
               help="Created by the setup script."),
-        Field("token_secret", "API token secret", "password", secret=True, required=True, group="Connection"),
+        Field("token_secret", "API token secret", "password", secret=True, group="Connection",
+              help="Printed by the setup script. Save the runner without it first to get the script."),
         Field("tls", "TLS certificate", "select", default="pin", group="Connection",
               options=[["pin", "Pin the certificate on first contact (self-signed)"], ["ca", "Verify against trusted CAs"]]),
         Field("node", "Node", placeholder="pve01", required=True, group="VMs",
