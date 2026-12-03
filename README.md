@@ -216,12 +216,17 @@ Jobs are kept in memory, so a restart forgets running and finished jobs.
 Add a **test runner** under *Settings* and every finished package gets a *Run test* button. The runner installs
 the package on a Windows machine the way Intune does (SYSTEM, session 0, 32-bit context), checks the detection
 rules, uninstalls it, checks again and shows a report with exit codes, changes and logs. The report is added to
-the zip. Runners are plugins; today there is *Windows machine* (a PC or VM you provide, over SSH, optionally
-reset to a snapshot before each test). See [docs/test-runners.md](docs/test-runners.md).
+the zip. Runners are plugins. Built in:
+
+- **Windows machine**: a PC or VM you provide, over SSH, optionally reset to a snapshot before each test.
+- **Linux VM host**: a Debian/Ubuntu machine with QEMU/KVM. Every test runs in a fresh Windows VM that is thrown
+  away afterwards, several tests can run in parallel, and users can pick the image (e.g. `win11-bare` or
+  `win11-runtimes`). Images are built with the Packer template in [vmhost/packer](vmhost/packer).
+
+See [docs/test-runners.md](docs/test-runners.md).
 
 ## Roadmap
 
-- **Linux VM host runner**: a Debian host with QEMU/KVM that starts a fresh Windows VM for every test.
 - **Agent loop**: let the AI test its own package and fix it, and confirm dependencies on a bare image.
   See the [concept and roadmap](docs/vm-test-worker.md).
 

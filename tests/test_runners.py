@@ -75,7 +75,7 @@ def test_runner_api_requires_admin_and_hides_secrets(client: TestClient):
     assert client.post("/api/admin/login", json={"key": "wrong"}).status_code == 401
     assert client.post("/api/admin/login", json={"key": "adm"}).status_code == 200
     types = client.get("/api/runner-types").json()
-    assert [t["type"] for t in types] == ["windows"]
+    assert [t["type"] for t in types] == ["windows", "vmhost"]
     res = client.post("/api/runners", json={"type": "windows", "name": "pkg-test-01",
                                             "values": {"host": "10.0.0.9", "password": "pw"}})
     assert res.status_code == 200, res.text

@@ -42,6 +42,7 @@ class TestRun:
     error: str | None = None
     report: str | None = None
     has_logs: bool = False
+    image: str | None = None  # VM image, for runners that have several
 
     def emit(self, msg: str) -> None:
         self.events.append({"t": round(time.time() - self.created, 1), "msg": msg})
@@ -49,7 +50,7 @@ class TestRun:
     def public(self) -> dict:
         return {
             "id": self.id, "number": self.number, "runner_id": self.runner_id, "runner_name": self.runner_name,
-            "runner_type": self.runner_type, "status": self.status, "events": self.events, "error": self.error,
+            "runner_type": self.runner_type, "image": self.image, "status": self.status, "events": self.events, "error": self.error,
             "result": self.result, "report": self.report, "has_logs": self.has_logs,
             "elapsed": round((self.finished or time.time()) - self.created),
         }
@@ -99,7 +100,8 @@ def _mark(ok) -> str:
 
 def render_report(run: TestRun) -> str:
     r = run.result or {}
-    lines = [f"# Test {run.number}: {run.runner_name}", ""]
+    image = (run.result or {}).get("vm_image") or run.image
+    lines = [f"# Test {run.number}: {run.runner_name}" + (f" ({image})" if image else ""), ""]
     if run.status == "error":
         return "\n".join(lines + [f"**Test could not run:** {run.error}", ""])
     verdict = "Passed" if r.get("passed") else "Problems found"
@@ -144,6 +146,10 @@ def render_report(run: TestRun) -> str:
         lines += ["## New services", ""] + [f"- `{s}`" for s in services] + [""]
     if r.get("logs"):
         lines += ["## Logs", "", "In `logs.zip`: " + ", ".join(f"`{n}`" for n in r["logs"]), ""]
+    if r.get("screenshots"):
+        lines += [f"Screenshots of the VM screen are in `logs.zip` under `screenshots/`: {', '.join(r['screenshots'])}. "
+                  "Installers running as SYSTEM show their windows on a hidden desktop, so dialogs of a hanging "
+                  "install are usually not visible there.", ""]
     lines += ["> Tested by emulating the Intune Management Extension: SYSTEM account, session 0, commands started from "
               "32-bit cmd.exe in the package folder. A real Intune deployment can still differ (policies, user context, reboots).", ""]
     return "\n".join(lines)
@@ -162,7 +168,7 @@ class TestManager:
             self._sems[runner_id] = asyncio.Semaphore(max(1, slots))
         return self._sems[runner_id]
 
-    def start(self, job, runner_id: str) -> TestRun:
+    def start(self, job, runner_id: str, image: str | None = None) -> TestRun:
         problem = check_testable(job)
         if problem:
             raise ValueError(problem)
@@ -171,9 +177,11 @@ class TestManager:
             raise ValueError("Runner not found")
         if not runners.get(runner["type"]):
             raise ValueError(f"Runner type '{runner['type']}' is not available on this server")
+        if image and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,39}", image):
+            raise ValueError("Invalid image name")
         run = TestRun(id=uuid.uuid4().hex[:16], job_id=job.id, runner_id=runner["id"], runner_name=runner["name"],
-                      runner_type=runner["type"], number=len(job.tests) + 1)
-        run.emit(f"Queued on {runner['name']}")
+                      runner_type=runner["type"], number=len(job.tests) + 1, image=image or None)
+        run.emit(f"Queued on {runner['name']}" + (f" ({image})" if image else ""))
         job.tests.append(run)
         task = asyncio.create_task(self._run(job, run))
         self._tasks.add(task)
@@ -200,6 +208,8 @@ class TestManager:
                 await asyncio.to_thread(_zip_source, job.dir / "source", package)
                 ctx = RunnerContext(runner, lambda keys: self.store.update_runner(run.runner_id, host_keys=keys))
                 spec = build_spec(job.ui["result"])
+                if run.image:
+                    spec["image"] = run.image
                 result = await asyncio.wait_for(
                     plugin.run_test(ctx, run.id, spec, package, out_dir, run.emit), settings.test_max_minutes * 60)
                 run.result = result

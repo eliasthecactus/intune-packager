@@ -1,0 +1,1128 @@
+#!/usr/bin/env python3
+"""ip-vmhost: run Intune Packager tests in throwaway Windows VMs on a QEMU/KVM host.
+
+Installed by the setup script of an Intune Packager "Linux VM host" runner. Every test gets a fresh copy-on-write
+overlay of a golden image, a small CD with the package and the test harness, and is driven through the QEMU guest
+agent (which runs as SYSTEM inside Windows). The overlay is deleted after the test, so nothing persists.
+
+The packager reaches this host over SSH with a key that may only run this program (forced command in
+authorized_keys). Everything that key can do is in SSH_COMMANDS:
+
+  info                          host, images and problems as JSON
+  upload RUN FILE SIZE          receive a file of a test on stdin
+  start RUN IMAGE               start the test in the background
+  status RUN OFFSET             state and new progress lines
+  download RUN FILE             send a result file to stdout
+  abort RUN | cleanup RUN
+
+Admin commands, run on the host:
+
+  ip-vmhost doctor                          check the host
+  ip-vmhost image list
+  ip-vmhost image import NAME DISK [...]    add a golden image (qcow2, vmdk, vhdx or raw), see --help
+  ip-vmhost image remove NAME
+  ip-vmhost gc                              remove leftovers of old runs
+
+Only the Python standard library is used (Python 3.9+).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as _dt
+import json
+import os
+import random
+import re
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+from pathlib import Path
+
+VERSION = "1"
+CONFIG_FILE = os.environ.get("IP_VMHOST_CONFIG", "/etc/ip-vmhost.json")
+DEFAULTS = {
+    "data_dir": "/var/lib/ip-vmhost",
+    "bridge": "virbr-ipr",            # empty = VMs without network
+    "max_parallel": 1,
+    "reserve_memory_mb": 1024,        # kept free for the host
+    "boot_timeout_minutes": 10,
+    "keep_runs_hours": 24,
+    "accel": "kvm",
+    "qemu": "qemu-system-x86_64",
+    "qemu_img": "qemu-img",
+    "iso_tool": "xorriso",
+    "swtpm": "swtpm",
+    "bridge_helper": "/usr/lib/qemu/qemu-bridge-helper",
+    "ovmf_code": "",                  # empty = first one found below
+    "poll_seconds": 5,
+}
+OVMF_CODE = ["/usr/share/OVMF/OVMF_CODE_4M.fd", "/usr/share/OVMF/OVMF_CODE.fd", "/usr/share/edk2/ovmf/OVMF_CODE.fd"]
+OVMF_CODE_SECBOOT = ["/usr/share/OVMF/OVMF_CODE_4M.secboot.fd", "/usr/share/OVMF/OVMF_CODE.secboot.fd",
+                     "/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd"]
+OVMF_VARS = ["/usr/share/OVMF/OVMF_VARS_4M.fd", "/usr/share/OVMF/OVMF_VARS.fd", "/usr/share/edk2/ovmf/OVMF_VARS.fd"]
+
+RUN_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$")
+UPLOADS = {"Invoke-PackageTest.ps1": 4 << 20, "spec.json": 4 << 20, "package.zip": 64 << 30}
+DOWNLOAD_RE = re.compile(r"^(result\.json|logs\.zip|screenshot-\d{1,3}\.png)$")
+ACTIVE = ("queued", "running")
+GUEST_DIR = r"C:\ProgramData\IntunePackagerRunner"
+GUEST_PS = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+
+class Fail(Exception):
+    """An error for the caller (shown in the packager as is)."""
+
+    def __init__(self, message: str, **extra):
+        super().__init__(message)
+        self.extra = extra
+
+
+class Aborted(Exception):
+    pass
+
+
+# --------------------------------------------------------------------- basics
+def load_config() -> dict:
+    cfg = dict(DEFAULTS)
+    try:
+        cfg.update(json.loads(Path(CONFIG_FILE).read_text()))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        raise Fail(f"cannot read {CONFIG_FILE}: {exc}")
+    return cfg
+
+
+CFG: dict = {}
+
+
+def data_dir() -> Path:
+    return Path(CFG["data_dir"])
+
+
+def run_dir(run: str) -> Path:
+    if not RUN_RE.match(run or ""):
+        raise Fail("invalid run id")
+    return data_dir() / "runs" / run
+
+
+def now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def out(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def write_json(path: Path, obj) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=1))
+    os.replace(tmp, path)
+
+
+def read_json(path: Path, default=None):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def which(cmd: str) -> str | None:
+    return cmd if os.path.isabs(cmd) and os.access(cmd, os.X_OK) else shutil.which(cmd)
+
+
+def first_existing(paths) -> str | None:
+    return next((p for p in paths if p and os.path.isfile(p)), None)
+
+
+def meminfo() -> tuple[int, int]:
+    """(total, available) in MB."""
+    try:
+        values = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            key, _, rest = line.partition(":")
+            values[key] = int(rest.split()[0]) // 1024
+        return values.get("MemTotal", 0), values.get("MemAvailable", 0)
+    except (OSError, ValueError, IndexError):
+        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1 << 20)
+        return total, total
+
+
+def os_name() -> str:
+    try:
+        for line in Path("/etc/os-release").read_text().splitlines():
+            if line.startswith("PRETTY_NAME="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return sys.platform
+
+
+# --------------------------------------------------------------------- images
+def images_dir() -> Path:
+    return data_dir() / "images"
+
+
+def load_image(name: str) -> dict:
+    if not IMAGE_RE.match(name or ""):
+        raise Fail(f"invalid image name '{name}'")
+    meta = read_json(images_dir() / name / "image.json")
+    if not meta or not (images_dir() / name / "disk.qcow2").is_file():
+        names = ", ".join(i["name"] for i in list_images()) or "none"
+        raise Fail(f"image '{name}' not found on this host (available: {names})")
+    return meta
+
+
+def list_images() -> list[dict]:
+    result = []
+    if images_dir().is_dir():
+        for d in sorted(images_dir().iterdir()):
+            meta = read_json(d / "image.json")
+            if meta and (d / "disk.qcow2").is_file() and not d.name.startswith("."):
+                result.append(meta)
+    return result
+
+
+def image_in_use(name: str) -> bool:
+    return any(r.get("image") == name for r in active_runs())
+
+
+def chown_like_data_dir(path: Path) -> None:
+    if os.geteuid() != 0:
+        return
+    st = data_dir().stat()
+    for p in [path, *path.rglob("*")]:
+        os.chown(p, st.st_uid, st.st_gid)
+
+
+def image_import(args) -> None:
+    name = args.name
+    if not IMAGE_RE.match(name):
+        raise Fail("image names: lower case letters, digits, '.', '_' and '-' (max. 40), e.g. win11-bare")
+    src = Path(args.disk)
+    if not src.is_file():
+        raise Fail(f"{src} not found")
+    dst = images_dir() / name
+    if dst.exists() and not args.replace:
+        raise Fail(f"image '{name}' exists, use --replace")
+    if dst.exists() and image_in_use(name):
+        raise Fail(f"image '{name}' is used by a running test")
+    images_dir().mkdir(parents=True, exist_ok=True)
+    tmp = images_dir() / f".{name}.import-{os.getpid()}"
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir()
+    try:
+        disk = tmp / "disk.qcow2"
+        if args.move:
+            shutil.move(str(src), disk)
+        else:
+            print(f"Converting {src} to qcow2 ...", file=sys.stderr)
+            subprocess.run([CFG["qemu_img"], "convert", "-p", "-O", "qcow2", str(src), str(disk)], check=True)
+        code = args.firmware_code or ""
+        if args.firmware == "uefi":
+            code = code or first_existing([CFG["ovmf_code"]] + (OVMF_CODE_SECBOOT if args.secure_boot else OVMF_CODE))
+            if not code:
+                raise Fail("no OVMF firmware found (apt install ovmf)")
+            vars_src = args.vars or first_existing(OVMF_VARS)
+            if not vars_src:
+                raise Fail("no UEFI variable store given (--vars) and no OVMF_VARS template found")
+            shutil.copyfile(vars_src, tmp / "vars.fd")
+        meta = {
+            "name": name, "description": args.description or "", "firmware": args.firmware,
+            "secure_boot": bool(args.secure_boot), "tpm": bool(args.tpm), "ovmf_code": code,
+            "memory_mb": args.memory, "cpus": args.cpus, "disk_bus": args.disk_bus, "nic": args.nic,
+            "created": now(), "source": src.name, "size_gb": round(disk.stat().st_size / (1 << 30), 1),
+        }
+        write_json(tmp / "image.json", meta)
+        for f in tmp.iterdir():
+            f.chmod(0o444)  # golden images are never written, runs use overlays
+        chown_like_data_dir(tmp)
+        if dst.exists():
+            old = images_dir() / f".{name}.old-{os.getpid()}"
+            os.replace(dst, old)
+            shutil.rmtree(old, ignore_errors=True)
+        os.replace(tmp, dst)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    print(json.dumps(meta, indent=1))
+
+
+def image_remove(name: str) -> None:
+    load_image(name)
+    if image_in_use(name):
+        raise Fail(f"image '{name}' is used by a running test")
+    shutil.rmtree(images_dir() / name)
+    print(f"Removed {name}")
+
+
+# ----------------------------------------------------------------------- runs
+def state(run: str) -> dict:
+    return read_json(run_dir(run) / "state.json", {}) or {}
+
+
+def set_state(run: str, **values) -> dict:
+    st = state(run)
+    st.update(values, updated=now())
+    write_json(run_dir(run) / "state.json", st)
+    return st
+
+
+def step(run: str, msg: str) -> None:
+    with open(run_dir(run) / "progress.log", "a", encoding="utf-8") as f:
+        f.write(msg.replace("\r", " ").replace("\n", " ")[:1000] + "\n")
+
+
+def active_runs() -> list[dict]:
+    runs = []
+    base = data_dir() / "runs"
+    if base.is_dir():
+        for d in base.iterdir():
+            st = read_json(d / "state.json", {}) or {}
+            if st.get("state") in ACTIVE and alive(st.get("pid")):
+                runs.append(dict(st, run=d.name))
+    return runs
+
+
+def gc(verbose: bool = False) -> int:
+    base = data_dir() / "runs"
+    removed = 0
+    if not base.is_dir():
+        return 0
+    limit = time.time() - float(CFG["keep_runs_hours"]) * 3600
+    for d in base.iterdir():
+        st = read_json(d / "state.json", {}) or {}
+        if st.get("state") in ACTIVE and alive(st.get("pid")):
+            continue
+        try:
+            mtime = max(p.stat().st_mtime for p in [d, *d.iterdir()])
+        except (OSError, ValueError):
+            mtime = 0
+        if mtime < limit:
+            shutil.rmtree(d, ignore_errors=True)
+            removed += 1
+            if verbose:
+                print(f"removed {d.name}")
+    return removed
+
+
+# ----------------------------------------------------------------------- info
+def info() -> dict:
+    problems, warnings = [], []
+    total, available = meminfo()
+    images = list_images()
+    qemu = which(CFG["qemu"])
+    qemu_version = ""
+    if qemu:
+        try:
+            qemu_version = subprocess.run([qemu, "--version"], capture_output=True, text=True, timeout=20).stdout.splitlines()[0]
+        except (OSError, subprocess.SubprocessError, IndexError):
+            pass
+    else:
+        problems.append(f"{CFG['qemu']} not found (apt install qemu-system-x86)")
+    for key, pkg in (("qemu_img", "qemu-utils"), ("iso_tool", "xorriso")):
+        if not which(CFG[key]):
+            problems.append(f"{CFG[key]} not found (apt install {pkg})")
+    if CFG["accel"] == "kvm" and not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        problems.append("/dev/kvm is missing or not accessible: enable VT-x/AMD-V (nested virtualisation if this "
+                        "host is a VM) and add this user to the group kvm")
+    bridge = CFG["bridge"]
+    network = {"bridge": bridge, "up": None}
+    if bridge:
+        network["up"] = Path(f"/sys/class/net/{bridge}").exists()
+        if not network["up"]:
+            problems.append(f"network bridge {bridge} is missing (virsh net-start ipr-isolated)")
+        helper = CFG["bridge_helper"]
+        try:
+            if not os.stat(helper).st_mode & stat.S_ISUID:
+                problems.append(f"{helper} is not setuid root, VMs cannot join {bridge} (run the setup script again)")
+        except OSError:
+            problems.append(f"{helper} not found")
+    else:
+        warnings.append("VMs have no network (bridge is empty in the configuration)")
+    if any(i.get("firmware") == "uefi" for i in images) and not first_existing([CFG["ovmf_code"]] + OVMF_CODE + OVMF_CODE_SECBOOT):
+        problems.append("UEFI images exist but no OVMF firmware was found (apt install ovmf)")
+    if any(i.get("tpm") for i in images) and not which(CFG["swtpm"]):
+        problems.append("an image needs a TPM but swtpm is missing (apt install swtpm)")
+    try:
+        free = shutil.disk_usage(data_dir()).free / (1 << 30)
+    except OSError:
+        free = 0
+        problems.append(f"{data_dir()} is missing")
+    if not images:
+        warnings.append("no images yet: build one with vmhost/packer/build.sh or import one with 'ip-vmhost image import'")
+    return {
+        "version": VERSION, "hostname": socket.gethostname(), "os": os_name(), "cpus": os.cpu_count(),
+        "memory_mb": total, "memory_free_mb": available, "disk_free_gb": round(free, 1), "qemu": qemu_version,
+        "accel": CFG["accel"], "network": network, "max_parallel": int(CFG["max_parallel"]),
+        "running": len(active_runs()), "images": images, "problems": problems, "warnings": warnings,
+    }
+
+
+def doctor() -> int:
+    i = info()
+    print(f"ip-vmhost {i['version']} on {i['hostname']} ({i['os']})")
+    print(f"  CPUs {i['cpus']}, memory {i['memory_mb']} MB ({i['memory_free_mb']} MB available), "
+          f"{i['disk_free_gb']} GB free in {data_dir()}")
+    print(f"  {i['qemu'] or 'QEMU missing'}, accel {i['accel']}, bridge {i['network']['bridge'] or '-'} "
+          f"({'up' if i['network']['up'] else 'down' if i['network']['up'] is False else 'n/a'})")
+    print(f"  {i['running']} of {i['max_parallel']} test slot(s) in use")
+    print("Images:" if i["images"] else "Images: none")
+    for img in i["images"]:
+        print(f"  {img['name']:<20} {img.get('firmware')}, {img.get('memory_mb')} MB, {img.get('cpus')} vCPU, "
+              f"{img.get('size_gb')} GB, created {str(img.get('created'))[:10]}  {img.get('description', '')}")
+    for p in i["problems"]:
+        print(f"PROBLEM: {p}")
+    for w in i["warnings"]:
+        print(f"note: {w}")
+    if not i["problems"]:
+        print("OK")
+    return 1 if i["problems"] else 0
+
+
+# ------------------------------------------------------------ ssh commands
+def cmd_upload(run: str, name: str, size: str) -> dict:
+    if name not in UPLOADS:
+        raise Fail(f"unexpected file {name}")
+    try:
+        size_i = int(size)
+    except ValueError:
+        raise Fail("invalid size")
+    if not 0 <= size_i <= UPLOADS[name]:
+        raise Fail(f"{name} is too large")
+    rd = run_dir(run)
+    if state(run).get("state") in ACTIVE:
+        raise Fail("this run is already started")
+    (rd / "in").mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(data_dir()).free
+    if free < size_i * 2 + (8 << 30):
+        raise Fail(f"not enough disk space on the VM host ({free / (1 << 30):.1f} GB free)")
+    target = rd / "in" / name
+    tmp = target.with_name(name + ".part")
+    received = 0
+    with open(tmp, "wb") as f:
+        while True:
+            chunk = sys.stdin.buffer.read(1 << 20)
+            if not chunk:
+                break
+            received += len(chunk)
+            if received > size_i:
+                tmp.unlink(missing_ok=True)
+                raise Fail(f"{name}: more data than announced")
+            f.write(chunk)
+    if received != size_i:
+        tmp.unlink(missing_ok=True)
+        raise Fail(f"{name}: received {received} of {size_i} bytes")
+    os.replace(tmp, target)
+    return {"uploaded": name, "size": received}
+
+
+def cmd_start(run: str, image: str) -> dict:
+    rd = run_dir(run)
+    meta = load_image(image)
+    for name in UPLOADS:
+        if not (rd / "in" / name).is_file():
+            raise Fail(f"{name} was not uploaded")
+    st = state(run)
+    if st.get("state") in ACTIVE and alive(st.get("pid")):
+        return {"started": True, "already": True}
+    if st.get("state") in ("done", "failed", "aborted"):
+        raise Fail("this run has already finished, use a new run id")
+    gc()
+    running = active_runs()
+    if len(running) >= int(CFG["max_parallel"]):
+        raise Fail(f"all {CFG['max_parallel']} test slot(s) of this host are in use", busy=True)
+    _total, available = meminfo()
+    need = int(meta.get("memory_mb") or 4096) + int(CFG["reserve_memory_mb"])
+    if available < need:
+        raise Fail(f"not enough free memory on the VM host ({available} MB available, {need} MB needed)", busy=True)
+    set_state(run, state="queued", image=image, created=now())
+    log = open(rd / "worker.log", "ab")
+    proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_worker", run, image],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
+    set_state(run, pid=proc.pid)
+    return {"started": True}
+
+
+def cmd_status(run: str, offset: str) -> dict:
+    rd = run_dir(run)
+    st = state(run)
+    if not st:
+        raise Fail("unknown run")
+    try:
+        off = max(0, int(offset))
+    except ValueError:
+        off = 0
+    lines = []
+    try:
+        lines = (rd / "progress.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        pass
+    current = st.get("state")
+    if current in ACTIVE and not alive(st.get("pid")):
+        tail = ""
+        try:
+            tail = (rd / "worker.log").read_text(errors="replace")[-600:]
+        except OSError:
+            pass
+        st = set_state(run, state="failed", error="the test worker stopped unexpectedly: " + tail.strip())
+        current = "failed"
+    res = {"state": current, "progress": lines[off:], "next": len(lines), "error": st.get("error")}
+    if current not in ACTIVE:
+        res["files"] = sorted(p.name for p in (rd / "out").glob("*") if DOWNLOAD_RE.match(p.name)) if (rd / "out").is_dir() else []
+        res["guest"] = st.get("guest")
+    return res
+
+
+def cmd_download(run: str, name: str) -> None:
+    if not DOWNLOAD_RE.match(name):
+        raise Fail("unexpected file")
+    path = run_dir(run) / "out" / name
+    if not path.is_file():
+        raise Fail(f"{name} does not exist")
+    with open(path, "rb") as f:
+        shutil.copyfileobj(f, sys.stdout.buffer, 1 << 20)
+    sys.stdout.buffer.flush()
+
+
+def cmd_abort(run: str) -> dict:
+    st = state(run)
+    if st.get("state") in ACTIVE and alive(st.get("pid")):
+        os.kill(int(st["pid"]), signal.SIGTERM)
+        return {"aborted": True}
+    return {"aborted": False}
+
+
+def cmd_cleanup(run: str) -> dict:
+    rd = run_dir(run)
+    st = state(run)
+    if st.get("state") in ACTIVE and alive(st.get("pid")):
+        os.kill(int(st["pid"]), signal.SIGTERM)
+        for _ in range(60):
+            if not alive(st["pid"]):
+                break
+            time.sleep(0.5)
+    shutil.rmtree(rd, ignore_errors=True)
+    return {"cleaned": True}
+
+
+SSH_COMMANDS = {
+    "info": (0, lambda: info()),
+    "upload": (3, cmd_upload),
+    "start": (2, cmd_start),
+    "status": (2, cmd_status),
+    "download": (2, cmd_download),
+    "abort": (1, cmd_abort),
+    "cleanup": (1, cmd_cleanup),
+    "version": (0, lambda: {"version": VERSION}),
+}
+
+
+def ssh_main(command: str | None) -> int:
+    """Forced command: only SSH_COMMANDS, arguments checked, one JSON line out (download: raw bytes)."""
+    try:
+        argv = shlex.split(command or "")
+    except ValueError:
+        argv = []
+    if argv and os.path.basename(argv[0]) == "ip-vmhost":
+        argv = argv[1:]
+    if not argv or argv[0] not in SSH_COMMANDS:
+        out({"error": "this key may only run ip-vmhost commands: " + ", ".join(SSH_COMMANDS)})
+        return 2
+    nargs, fn = SSH_COMMANDS[argv[0]]
+    if len(argv) - 1 != nargs:
+        out({"error": f"{argv[0]} expects {nargs} argument(s)"})
+        return 2
+    try:
+        result = fn(*argv[1:])
+    except Fail as exc:
+        if argv[0] == "download":
+            sys.stderr.write(str(exc) + "\n")
+        else:
+            out({"error": str(exc), **exc.extra})
+        return 2
+    if result is not None:
+        out(result)
+    return 0
+
+
+# ---------------------------------------------------------- QEMU protocols
+class ProtocolError(Exception):
+    pass
+
+
+class _Channel:
+    """Newline-delimited JSON over a unix socket."""
+
+    def __init__(self, path: str, timeout: float):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        try:
+            self.sock.connect(path)
+        except OSError:
+            self.sock.close()
+            raise
+        self.buf = b""
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def send(self, obj: dict) -> None:
+        self.sock.sendall(json.dumps(obj).encode() + b"\n")
+
+    def recv(self, timeout: float) -> dict:
+        deadline = time.monotonic() + timeout
+        while True:
+            self.buf = self.buf.lstrip(b"\xff\r\n ")
+            nl = self.buf.find(b"\n")
+            if nl >= 0:
+                line, self.buf = self.buf[:nl], self.buf[nl + 1:]
+                try:
+                    return json.loads(line.decode("utf-8", "replace").strip("\xff"))
+                except ValueError:
+                    continue
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise socket.timeout("no answer")
+            self.sock.settimeout(left)
+            chunk = self.sock.recv(1 << 20)
+            if not chunk:
+                raise ProtocolError("connection closed")
+            self.buf += chunk
+
+
+class Qmp:
+    def __init__(self, path: str):
+        self.ch = _Channel(path, 10)
+        greeting = self.ch.recv(10)
+        if "QMP" not in greeting:
+            raise ProtocolError("no QMP greeting")
+        self.cmd("qmp_capabilities")
+
+    def cmd(self, execute: str, arguments: dict | None = None, timeout: float = 30):
+        msg = {"execute": execute}
+        if arguments:
+            msg["arguments"] = arguments
+        self.ch.send(msg)
+        while True:
+            res = self.ch.recv(timeout)
+            if "event" in res:
+                continue
+            if "error" in res:
+                raise ProtocolError(res["error"].get("desc", str(res["error"])))
+            return res.get("return")
+
+    def close(self) -> None:
+        self.ch.close()
+
+
+class Agent:
+    """QEMU guest agent client. The agent runs as LocalSystem in Windows."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.ch: _Channel | None = None
+
+    def close(self) -> None:
+        if self.ch:
+            self.ch.close()
+        self.ch = None
+
+    def _sync(self) -> None:
+        self.close()
+        self.ch = _Channel(self.path, 5)
+        sync_id = random.randint(1, 2 ** 31)
+        self.ch.send({"execute": "guest-sync-delimited", "arguments": {"id": sync_id}})
+        deadline = time.monotonic() + 5
+        while True:
+            res = self.ch.recv(max(0.1, deadline - time.monotonic()))
+            if res.get("return") == sync_id:
+                return
+
+    def cmd(self, execute: str, arguments: dict | None = None, timeout: float = 60):
+        try:
+            if not self.ch:
+                self._sync()
+            msg = {"execute": execute}
+            if arguments is not None:
+                msg["arguments"] = arguments
+            self.ch.send(msg)
+            res = self.ch.recv(timeout)
+        except (OSError, ProtocolError):
+            self.close()
+            raise
+        if "error" in res:
+            raise ProtocolError(res["error"].get("desc", str(res["error"])))
+        return res.get("return")
+
+    def ping(self) -> bool:
+        try:
+            self.cmd("guest-ping", timeout=5)
+            return True
+        except (OSError, ProtocolError):
+            return False
+
+    def exec(self, path: str, args: list[str], timeout: float) -> tuple[int, str, str]:
+        pid = self.cmd("guest-exec", {"path": path, "arg": args, "capture-output": True})["pid"]
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            st = self.cmd("guest-exec-status", {"pid": pid})
+            if st.get("exited"):
+                dec = lambda k: base64.b64decode(st.get(k) or "").decode("utf-8", "replace")  # noqa: E731
+                code = st.get("exitcode")
+                return (code if code is not None else -1), dec("out-data"), dec("err-data")
+            time.sleep(0.5)
+        raise ProtocolError(f"{os.path.basename(path)} did not finish within {int(timeout)} s")
+
+    def powershell(self, script: str, timeout: float = 120) -> tuple[int, str, str]:
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode()
+        return self.exec(GUEST_PS, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                    "-EncodedCommand", encoded], timeout)
+
+    def read_file(self, path: str, limit: int = 512 << 20) -> bytes | None:
+        try:
+            handle = self.cmd("guest-file-open", {"path": path, "mode": "rb"})
+        except ProtocolError:
+            return None
+        data = bytearray()
+        try:
+            while True:
+                chunk = self.cmd("guest-file-read", {"handle": handle, "count": 4 << 20}, timeout=120)
+                data += base64.b64decode(chunk.get("buf-b64") or "")
+                if chunk.get("eof") or not chunk.get("count") or len(data) > limit:
+                    break
+        finally:
+            try:
+                self.cmd("guest-file-close", {"handle": handle})
+            except (OSError, ProtocolError):
+                pass
+        return bytes(data)
+
+
+def last_json(text: str) -> dict:
+    for line in reversed(text.strip().splitlines()):
+        line = line.strip().lstrip("\ufeff")
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except ValueError:
+                continue
+    raise ProtocolError("unexpected output from Windows: " + (text.strip()[-400:] or "(empty)"))
+
+
+def ppm_to_png(ppm: bytes) -> bytes:
+    """QEMU before 7.1 only writes PPM screenshots."""
+    parts = []
+    pos = 0
+    while len(parts) < 4:
+        while ppm[pos:pos + 1].isspace():
+            pos += 1
+        if ppm[pos:pos + 1] == b"#":
+            pos = ppm.index(b"\n", pos) + 1
+            continue
+        end = pos
+        while not ppm[end:end + 1].isspace():
+            end += 1
+        parts.append(ppm[pos:end])
+        pos = end
+    if parts[0] != b"P6" or int(parts[3]) != 255:
+        raise ValueError("unsupported PPM")
+    width, height = int(parts[1]), int(parts[2])
+    pixels = ppm[pos + 1:]
+    row = width * 3
+    raw = b"".join(b"\x00" + pixels[y * row:(y + 1) * row] for y in range(height))
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+# --------------------------------------------------------------------- worker
+BOOTSTRAP = r"""
+$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+$run = '@RUN@'
+$dir = Join-Path $env:ProgramData "IntunePackagerRunner\$run"
+$src = $null
+for ($i = 0; $i -lt 90 -and -not $src; $i++) {
+    foreach ($d in [IO.DriveInfo]::GetDrives()) {
+        if ($d.DriveType -eq 'CDRom' -and $d.IsReady) {
+            $marker = Join-Path $d.RootDirectory.FullName 'ipr-run.txt'
+            if ((Test-Path $marker) -and ((Get-Content $marker -Raw).Trim() -eq $run)) { $src = $d.RootDirectory.FullName }
+        }
+    }
+    if (-not $src) { Start-Sleep -Seconds 2 }
+}
+if (-not $src) { throw 'The package CD is not visible in Windows' }
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+foreach ($f in 'Invoke-PackageTest.ps1', 'spec.json', 'package.zip') {
+    Copy-Item -LiteralPath (Join-Path $src $f) -Destination $dir -Force
+}
+Get-ChildItem $dir -File | ForEach-Object { $_.IsReadOnly = $false }
+& "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+    -File "$dir\Invoke-PackageTest.ps1" -Action start -RunDir $dir
+"""
+
+
+class Vm:
+    def __init__(self, run: str, image: dict):
+        self.run = run
+        self.image = image
+        self.rd = run_dir(run)
+        self.vm_dir = self.rd / "vm"
+        sock_dir = self.vm_dir
+        if len(str(sock_dir / "qmp.sock")) > 100:  # unix socket paths are limited to ~108 bytes
+            sock_dir = Path(tempfile.mkdtemp(prefix="ipr-"))
+        self.sock_dir = sock_dir
+        self.qmp_path = str(sock_dir / "qmp.sock")
+        self.qga_path = str(sock_dir / "qga.sock")
+        self.tpm_path = str(sock_dir / "tpm.sock")
+        self.proc: subprocess.Popen | None = None
+        self.tpm: subprocess.Popen | None = None
+        self.agent = Agent(self.qga_path)
+        self.shots = 0
+
+    # ---------------------------------------------------------- lifecycle
+    def prepare(self) -> None:
+        self.vm_dir.mkdir(parents=True, exist_ok=True)
+        base = images_dir() / self.image["name"]
+        subprocess.run([CFG["qemu_img"], "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(base / "disk.qcow2"),
+                        str(self.vm_dir / "overlay.qcow2")], check=True, capture_output=True)
+        if self.image.get("firmware") == "uefi":
+            shutil.copyfile(base / "vars.fd", self.vm_dir / "vars.fd")
+            (self.vm_dir / "vars.fd").chmod(0o600)
+        cd = self.vm_dir / "cd"
+        cd.mkdir(exist_ok=True)
+        for name in UPLOADS:
+            os.link(self.rd / "in" / name, cd / name) if _same_fs(self.rd, cd) else shutil.copyfile(self.rd / "in" / name, cd / name)
+        (cd / "ipr-run.txt").write_text(self.run)
+        subprocess.run([CFG["iso_tool"], "-as", "mkisofs", "-quiet", "-iso-level", "3", "-J", "-joliet-long", "-R",
+                        "-V", "IPRTEST", "-o", str(self.vm_dir / "package.iso"), str(cd)], check=True, capture_output=True)
+        shutil.rmtree(cd, ignore_errors=True)
+
+    def command(self) -> list[str]:
+        img, accel = self.image, CFG["accel"]
+        secure = bool(img.get("secure_boot"))
+        machine = f"q35,accel={accel}" + (",smm=on" if secure else "")
+        cpu = "host,hv_relaxed,hv_spinlocks=0x1fff,hv_vapic,hv_time" if accel == "kvm" else "max"
+        mac = "52:54:00:%02x:%02x:%02x" % tuple(random.randint(0, 255) for _ in range(3))
+        cmd = [CFG["qemu"], "-name", f"ipr-{self.run}", "-machine", machine, "-cpu", cpu,
+               "-smp", str(img.get("cpus") or 2), "-m", str(img.get("memory_mb") or 4096),
+               "-nodefaults", "-no-user-config", "-display", "none", "-vga", "std", "-rtc", "base=localtime",
+               "-device", "qemu-xhci", "-device", "usb-tablet",
+               "-qmp", f"unix:{self.qmp_path},server=on,wait=off",
+               "-chardev", f"socket,id=qga0,path={self.qga_path},server=on,wait=off",
+               "-device", "virtio-serial-pci", "-device", "virtserialport,chardev=qga0,name=org.qemu.guest_agent.0",
+               "-drive", f"if=none,id=disk0,file={self.vm_dir / 'overlay.qcow2'},format=qcow2,cache=unsafe,discard=unmap",
+               "-drive", f"if=none,id=cd0,file={self.vm_dir / 'package.iso'},format=raw,media=cdrom,readonly=on",
+               "-device", "ide-cd,drive=cd0,bus=ide.1"]
+        if img.get("disk_bus") == "virtio":
+            cmd += ["-device", "virtio-blk-pci,drive=disk0,bootindex=1"]
+        else:
+            cmd += ["-device", "ide-hd,drive=disk0,bus=ide.0,bootindex=1"]
+        if img.get("firmware") == "uefi":
+            code = img.get("ovmf_code") if img.get("ovmf_code") and os.path.isfile(img["ovmf_code"]) else \
+                first_existing([CFG["ovmf_code"]] + (OVMF_CODE_SECBOOT if secure else OVMF_CODE))
+            if not code:
+                raise Fail("OVMF firmware not found (apt install ovmf)")
+            cmd += ["-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={code}",
+                    "-drive", f"if=pflash,format=raw,unit=1,file={self.vm_dir / 'vars.fd'}"]
+            if secure:
+                cmd += ["-global", "driver=cfi.pflash01,property=secure,value=on"]
+        if img.get("tpm"):
+            cmd += ["-chardev", f"socket,id=chrtpm,path={self.tpm_path}", "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
+                    "-device", "tpm-crb,tpmdev=tpm0"]
+        if CFG["bridge"]:
+            nic = "e1000e" if img.get("nic") == "e1000e" else "virtio-net-pci"
+            cmd += ["-netdev", f"bridge,id=net0,br={CFG['bridge']},helper={CFG['bridge_helper']}",
+                    "-device", f"{nic},netdev=net0,mac={mac}"]
+        return cmd
+
+    def start(self) -> None:
+        if self.image.get("tpm"):
+            (self.vm_dir / "tpm").mkdir(exist_ok=True)
+            self.tpm = subprocess.Popen([CFG["swtpm"], "socket", "--tpm2", "--tpmstate", f"dir={self.vm_dir / 'tpm'}",
+                                         "--ctrl", f"type=unixio,path={self.tpm_path}"],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(50):
+                if os.path.exists(self.tpm_path):
+                    break
+                time.sleep(0.1)
+        log = open(self.vm_dir / "qemu.log", "ab")
+        self.proc = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        for _ in range(100):
+            if os.path.exists(self.qmp_path) or self.proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        self.ensure_running()
+
+    def ensure_running(self) -> None:
+        if self.proc and self.proc.poll() is not None:
+            raise Fail("QEMU stopped: " + self.qemu_log())
+
+    def qemu_log(self) -> str:
+        try:
+            return (self.vm_dir / "qemu.log").read_text(errors="replace").strip()[-600:] or f"exit code {self.proc.returncode}"
+        except OSError:
+            return "no log"
+
+    def wait_for_windows(self, timeout: float) -> dict:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.ensure_running()
+            if self.agent.ping():
+                try:
+                    return self.agent.cmd("guest-get-osinfo") or {}
+                except (OSError, ProtocolError):
+                    return {}
+            time.sleep(3)
+        raise Fail(f"Windows did not answer within {int(timeout // 60)} minutes (QEMU guest agent missing in the image, "
+                   "or Windows is stuck while booting; see the screenshot)")
+
+    def screenshot(self, label: str = "") -> str | None:
+        if not self.proc or self.proc.poll() is not None:
+            return None
+        out_dir = self.rd / "out"
+        out_dir.mkdir(exist_ok=True)
+        self.shots += 1
+        target = out_dir / f"screenshot-{self.shots:02d}.png"
+        try:
+            qmp = Qmp(self.qmp_path)
+            try:
+                try:
+                    qmp.cmd("screendump", {"filename": str(target), "format": "png"})
+                except ProtocolError:
+                    ppm = self.vm_dir / "screen.ppm"
+                    qmp.cmd("screendump", {"filename": str(ppm)})
+                    target.write_bytes(ppm_to_png(ppm.read_bytes()))
+                    ppm.unlink(missing_ok=True)
+            finally:
+                qmp.close()
+        except (OSError, ProtocolError, ValueError) as exc:
+            step(self.run, f"Screenshot failed: {exc}")
+            return None
+        step(self.run, f"Screenshot {target.name}" + (f": {label}" if label else ""))
+        return target.name
+
+    def stop(self) -> None:
+        self.agent.close()
+        if self.proc and self.proc.poll() is None:
+            try:
+                qmp = Qmp(self.qmp_path)
+                try:
+                    qmp.cmd("quit", timeout=5)
+                finally:
+                    qmp.close()
+            except (OSError, ProtocolError):
+                pass
+            try:
+                self.proc.wait(15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(10)
+        if self.tpm and self.tpm.poll() is None:
+            self.tpm.terminate()
+            try:
+                self.tpm.wait(10)
+            except subprocess.TimeoutExpired:
+                self.tpm.kill()
+        for name in ("overlay.qcow2", "vars.fd", "package.iso", "tpm", "cd"):
+            p = self.vm_dir / name
+            shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+        if self.sock_dir != self.vm_dir:
+            shutil.rmtree(self.sock_dir, ignore_errors=True)
+
+
+def _same_fs(a: Path, b: Path) -> bool:
+    try:
+        return a.stat().st_dev == b.stat().st_dev
+    except OSError:
+        return False
+
+
+def worker(run: str, image_name: str) -> int:
+    rd = run_dir(run)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+    def on_term(_sig, _frame):
+        raise Aborted()
+
+    signal.signal(signal.SIGTERM, on_term)
+    set_state(run, state="running", pid=os.getpid(), started=now())
+    vm = None
+    guest_dir = f"{GUEST_DIR}\\{run}"
+    harness = f"{guest_dir}\\Invoke-PackageTest.ps1"
+
+    def harness_args(action: str, *extra: str) -> list[str]:
+        return ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", harness,
+                "-Action", action, "-RunDir", guest_dir, *extra]
+
+    try:
+        image = load_image(image_name)
+        spec = json.loads((rd / "in" / "spec.json").read_text(encoding="utf-8-sig"))
+        step(run, f"Creating a fresh VM from image {image_name} ({image.get('memory_mb')} MB, {image.get('cpus')} vCPU)")
+        vm = Vm(run, image)
+        vm.prepare()
+        vm.start()
+        boot_started = time.monotonic()
+        step(run, "Waiting for Windows to boot")
+        try:
+            os_info = vm.wait_for_windows(float(CFG["boot_timeout_minutes"]) * 60)
+        except Fail:
+            vm.screenshot("Windows did not answer")
+            raise
+        guest = " ".join(str(os_info.get(k)) for k in ("pretty-name", "kernel-release") if os_info.get(k))
+        set_state(run, guest=guest)
+        step(run, f"Windows is up after {int(time.monotonic() - boot_started)} s" + (f": {guest}" if guest else ""))
+
+        step(run, "Copying the package into the VM and starting the test as SYSTEM")
+        code, sout, serr = vm.agent.powershell(BOOTSTRAP.replace("@RUN@", run), timeout=600)
+        started = last_json(sout + "\n" + serr) if code == 0 else {}
+        if not started.get("started"):
+            raise Fail("could not start the test in the VM: " + (serr or sout).strip()[-500:])
+
+        limit = 60 * (int(spec.get("max_install_minutes") or 60) * 2 + 15)
+        deadline = time.monotonic() + limit
+        offset, hstate = 0, "running"
+        while True:
+            time.sleep(float(CFG["poll_seconds"]))
+            vm.ensure_running()
+            if time.monotonic() > deadline:
+                vm.screenshot("test timed out")
+                try:
+                    vm.agent.exec(GUEST_PS, harness_args("abort"), 60)
+                except (OSError, ProtocolError):
+                    pass
+                raise Fail(f"the test did not finish within {limit // 60} minutes and was aborted")
+            try:
+                code, sout, serr = vm.agent.exec(GUEST_PS, harness_args("status", "-Offset", str(offset)), 120)
+                status = last_json(sout)
+            except (OSError, ProtocolError) as exc:
+                step(run, f"(guest agent: {exc}, retrying)")
+                continue
+            for line in status.get("progress") or []:
+                step(run, str(line))
+            offset = int(status.get("next") or offset)
+            hstate = status.get("state") or "unknown"
+            if hstate in ("done", "failed", "aborted"):
+                break
+
+        out_dir = rd / "out"
+        out_dir.mkdir(exist_ok=True)
+        result = vm.agent.read_file(f"{guest_dir}\\result.json")
+        logs = vm.agent.read_file(f"{guest_dir}\\logs.zip")
+        if logs:
+            (out_dir / "logs.zip").write_bytes(logs)
+        if not result:
+            vm.screenshot("no result")
+            raise Fail(f"the test ended ({hstate}) without a result")
+        (out_dir / "result.json").write_bytes(result)
+        vm.screenshot("end of test")
+        set_state(run, state="done")
+        return 0
+    except Aborted:
+        step(run, "Test aborted")
+        set_state(run, state="aborted", error="aborted")
+        return 1
+    except Fail as exc:
+        step(run, f"Error: {exc}")
+        set_state(run, state="failed", error=str(exc))
+        return 1
+    except Exception as exc:  # noqa: BLE001 - report everything to the packager
+        step(run, f"Error: {type(exc).__name__}: {exc}")
+        set_state(run, state="failed", error=f"{type(exc).__name__}: {exc}")
+        return 1
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # cleanup must not be interrupted
+        if vm:
+            vm.stop()
+
+
+# ----------------------------------------------------------------------- main
+def main(argv: list[str]) -> int:
+    global CFG
+    try:
+        CFG = load_config()
+    except Fail as exc:
+        out({"error": str(exc)})
+        return 2
+    if argv[:1] == ["ssh"]:
+        return ssh_main(os.environ.get("SSH_ORIGINAL_COMMAND"))
+    if argv[:1] == ["_worker"] and len(argv) == 3:
+        return worker(argv[1], argv[2])
+    if argv and argv[0] in SSH_COMMANDS:
+        return ssh_main(shlex.join(argv))
+
+    parser = argparse.ArgumentParser(prog="ip-vmhost", description="Intune Packager VM host helper")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("doctor", help="check this host")
+    sub.add_parser("gc", help="remove leftovers of old runs")
+    img = sub.add_parser("image", help="manage golden images").add_subparsers(dest="action", required=True)
+    img.add_parser("list")
+    rm = img.add_parser("remove")
+    rm.add_argument("name")
+    imp = img.add_parser("import", help="add a golden image")
+    imp.add_argument("name", help="e.g. win11-bare")
+    imp.add_argument("disk", help="disk image (qcow2, vmdk, vhdx, raw); it must have the QEMU guest agent installed")
+    imp.add_argument("--firmware", choices=["uefi", "bios"], default="uefi")
+    imp.add_argument("--vars", help="UEFI variable store from the build (Packer: efivars.fd)")
+    imp.add_argument("--firmware-code", help="OVMF code file the image was built with")
+    imp.add_argument("--secure-boot", action="store_true")
+    imp.add_argument("--tpm", action="store_true", help="give the VMs a (fresh) TPM 2.0")
+    imp.add_argument("--memory", type=int, default=4096, help="MB (default 4096)")
+    imp.add_argument("--cpus", type=int, default=2)
+    imp.add_argument("--disk-bus", choices=["sata", "virtio"], default="sata")
+    imp.add_argument("--nic", choices=["virtio", "e1000e"], default="virtio")
+    imp.add_argument("--description", default="")
+    imp.add_argument("--move", action="store_true", help="move a qcow2 instead of converting a copy")
+    imp.add_argument("--replace", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "doctor":
+            return doctor()
+        if args.cmd == "gc":
+            print(f"{gc(verbose=True)} run(s) removed")
+            return 0
+        if args.action == "list":
+            for i in list_images():
+                print(f"{i['name']:<20} {i.get('firmware')}, {i.get('memory_mb')} MB, {i.get('cpus')} vCPU, "
+                      f"{i.get('size_gb')} GB, {str(i.get('created'))[:10]}  {i.get('description', '')}")
+            return 0
+        if args.action == "remove":
+            image_remove(args.name)
+            return 0
+        image_import(args)
+        return 0
+    except Fail as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except subprocess.CalledProcessError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

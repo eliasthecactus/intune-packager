@@ -1,11 +1,16 @@
 # Concept: VM test worker
 
-> Status: **phase 1 implemented** as plugin-based test runners with the *Windows machine* type
-> (see [test-runners.md](test-runners.md)). The Linux VM host is next.
+> Status: **phases 1 and 2 implemented** as plugin-based test runners: *Windows machine* and *Linux VM host*
+> (see [test-runners.md](test-runners.md)). The agent loop is next.
 >
 > Change against the first version of this concept: the packager **connects to runners over SSH** instead of
 > workers pulling jobs. Runners are added on the settings page (host, user, generated key, test), which needs no
 > extra service on the target. A pull-based agent stays an option for hosts behind NAT.
+>
+> Changes in phase 2: the VM host runs QEMU directly as an unprivileged user (`ip-vmhost`, forced SSH command)
+> instead of a libvirt-python worker; libvirt only provides the isolated NAT network. The test inside the VM uses
+> the same PowerShell harness as the Windows machine runner, started through the guest agent. The sections below
+> are the original concept; where they differ, [test-runners.md](test-runners.md) describes what is built.
 
 The packager builds Intune Win32 apps without ever executing the installer. Everything it knows comes from
 static analysis and web research, so every result carries the note "test on a pilot device". The VM test
@@ -151,8 +156,8 @@ Faster starts (later): save a booted VM's memory state once and restore it per r
 | Phase | Scope | Status |
 |---|---|---|
 | 1. Runner foundation | Plugin registry, settings page with admin key, encrypted secrets, generated SSH keys, host-key pinning, PowerShell harness (SYSTEM, 32-bit, detection, uninstall, ARP/service diff, logs), *Run test* on the result page, report in UI and zip, runner type *Windows machine* with reset via URL or SSH command | **done** |
-| 2. Linux VM host | Runner type for Debian + QEMU/KVM: setup script, `ip-vmhost` helper over SSH, Packer images (`win11-bare`, `win11-runtimes`), qcow2 overlays, guest agent, screenshots, parallel slots | next |
-| 3. Agent loop | `test_in_vm` tool, "test automatically" option, max. two rounds, bare vs runtimes comparison to confirm dependencies, app smoke test | planned |
+| 2. Linux VM host | Runner type for Debian/Ubuntu + QEMU/KVM: setup script, `ip-vmhost` helper (forced SSH command), Packer images (`win11-bare`, `win11-runtimes`), qcow2 overlays, package CD, guest agent, isolated network, screenshots, parallel slots, image choice per test | **done** |
+| 3. Agent loop | `test_in_vm` tool, "test automatically" option, max. two rounds, bare vs runtimes comparison to confirm dependencies, app smoke test | next |
 | 4. Extras | User-context installs, reboots, Windows Sandbox mode (needs a spike), pull-based agent for hosts behind NAT, live console, Hyper-V / Proxmox runner types, end-to-end check in a real Intune test tenant | planned |
 
 ## Open questions

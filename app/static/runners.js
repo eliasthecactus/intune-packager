@@ -90,7 +90,7 @@
     $("runner-count").textContent = runnerCache.length ? `${runnerCache.length} runner${runnerCache.length > 1 ? "s" : ""}` : "";
     if (!runnerCache.length) {
       list.appendChild(el("li", { class: "empty" },
-        "<strong>No runners yet.</strong><br><span class=\"muted\">Add a Windows machine to test packages before they reach a pilot device.</span>"));
+        "<strong>No runners yet.</strong><br><span class=\"muted\">Add a Windows machine or a Linux VM host to test packages before they reach a pilot device.</span>"));
       return;
     }
     runnerCache.forEach((r) => {
@@ -248,8 +248,9 @@
     const panel = el("div", { class: "key-panel" });
     panel.appendChild(el("h3", {}, "Connect the machine"));
     if (runner.public_key) {
+      const setup = (type && type.setup_info) || { intro: "Run the setup script once on the target.", label: "Setup script", ext: "txt" };
       panel.appendChild(el("p", { class: "small" },
-        `1. Run the setup script once on the test machine in an elevated Windows PowerShell. It installs the OpenSSH server, creates the account <code>${esc(runner.config.username || "")}</code>, adds this runner's public key and opens port 22. Read it before you run it.`));
+        "1. " + esc(setup.intro).replace("{user}", `<code>${esc(runner.config.username || "")}</code>`)));
       const pk = el("div", { class: "item" });
       pk.innerHTML = `<div class="k"><span>Public key · ${esc(runner.key_fingerprint || "")}</span></div><div class="v">${esc(runner.public_key)}</div>`;
       pk.querySelector(".k").appendChild(copyButton(runner.public_key));
@@ -260,10 +261,10 @@
         onclick: async () => {
           const res = await fetch(`/api/runners/${runner.id}/setup-script`, { credentials: "same-origin" });
           const text = await res.text();
-          scriptBox.innerHTML = '<div class="k"><span>Setup script (PowerShell, run as administrator)</span></div>';
+          scriptBox.innerHTML = `<div class="k"><span>${esc(setup.label)}</span></div>`;
           scriptBox.querySelector(".k").appendChild(copyButton(text));
           scriptBox.appendChild(el("pre", { class: "v code" })).textContent = text;
-          const a = el("a", { class: "small", download: `setup-${runner.name.replace(/[^\w.-]+/g, "-")}.ps1` }, "Download as .ps1");
+          const a = el("a", { class: "small", download: `setup-${runner.name.replace(/[^\w.-]+/g, "-")}.${setup.ext}` }, `Download as .${setup.ext}`);
           a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
           scriptBox.appendChild(a);
           scriptBox.hidden = false;
@@ -332,17 +333,28 @@
       picks.forEach((p) => select.appendChild(el("option", { value: p.id }, esc(`${p.name} · ${p.online ? "online" : p.checked ? "offline" : "not checked"} · ${p.message}`))));
       const firstOnline = picks.find((p) => p.online);
       if (firstOnline) select.value = firstOnline.id;
+      const imageSelect = el("select", { "aria-label": "Image" });
+      const syncImages = () => {
+        const p = picks.find((x) => x.id === select.value) || {};
+        const images = p.images || [];
+        imageSelect.innerHTML = "";
+        images.forEach((name) => imageSelect.appendChild(el("option", { value: name }, esc(name))));
+        if (p.default_image && images.includes(p.default_image)) imageSelect.value = p.default_image;
+        imageSelect.hidden = images.length < 2;
+      };
+      select.addEventListener("change", syncImages);
+      syncImages();
       const go = el("button", { type: "button", class: "primary" }, data.tests.length ? "Test again" : "Run test");
       const err = el("p", { class: "error-text", hidden: true });
       go.addEventListener("click", async () => {
         go.disabled = true;
         err.hidden = true;
         try {
-          await api(`/api/jobs/${jobId}/tests`, json("POST", { runner_id: select.value }));
+          await api(`/api/jobs/${jobId}/tests`, json("POST", { runner_id: select.value, image: imageSelect.hidden ? null : imageSelect.value }));
           await window.renderTests(jobId);
         } catch (ex) { err.textContent = ex.message; err.hidden = false; go.disabled = false; }
       });
-      row.append(select, go);
+      row.append(select, imageSelect, go);
       box.append(row, err);
     } else if (data.reason) {
       box.appendChild(el("p", { class: "muted small" }, esc(data.reason)));
@@ -358,7 +370,7 @@
     const [label, cls] = STATUS[t.status] || [t.status, ""];
     const card = el("div", { class: "test-card" });
     const running = t.status === "queued" || t.status === "running";
-    card.innerHTML = `<div class="row between"><strong>Test ${t.number} on ${esc(t.runner_name)}</strong>
+    card.innerHTML = `<div class="row between"><strong>Test ${t.number} on ${esc(t.runner_name)}${t.image ? " · " + esc(t.image) : ""}</strong>
       <span class="pill ${cls}">${running ? '<span class="spinner"></span>' : ""}${label} · ${fmtTime(t.elapsed)}</span></div>`;
     if (running) {
       const ol = el("ol", { class: "events" });

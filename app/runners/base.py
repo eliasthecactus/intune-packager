@@ -76,6 +76,9 @@ class RunnerPlugin(ABC):
     requirements: list[str] = []
     fields: list[Field] = []
     uses_ssh_key: bool = True  # the packager generates a key pair per runner
+    # How the settings page presents setup_script(): intro text (may contain {user}), label, file extension
+    setup_info: dict = {"intro": "Run the setup script once on the target. Read it before you run it.",
+                        "label": "Setup script", "ext": "txt"}
 
     # ---------------------------------------------------------------- config
     def split_config(self, values: dict, previous_secrets: dict | None = None) -> tuple[dict, dict, list[str]]:
@@ -136,7 +139,7 @@ class RunnerPlugin(ABC):
         return {
             "type": self.type_id, "label": self.label, "description": self.description, "icon": self.icon,
             "requirements": self.requirements, "fields": [f.public() for f in self.fields],
-            "uses_ssh_key": self.uses_ssh_key,
+            "uses_ssh_key": self.uses_ssh_key, "setup_info": self.setup_info,
         }
 
     def summary(self, config: dict) -> str:
