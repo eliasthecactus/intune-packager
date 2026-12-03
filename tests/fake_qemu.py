@@ -2,7 +2,8 @@
 """Stand-in for qemu-system-x86_64, qemu-img and xorriso in the VM host tests.
 
 Called through small wrapper scripts as "fake_qemu.py TOOL ARGS". As QEMU it serves QMP and a QEMU guest agent that behaves like Windows running the test harness.
-Behaviour switches come from FAKE_QEMU_MODE: "ok" (default), "noboot" (no guest agent), "fail" (no result).
+Behaviour switches come from FAKE_QEMU_MODE: "ok" (default), "noboot" (no guest agent), "fail" (no result),
+"reboot" (Windows restarts during the test: the guest agent is away for two polls).
 """
 import base64
 import json
@@ -15,6 +16,10 @@ from pathlib import Path
 
 MODE = os.environ.get("FAKE_QEMU_MODE", "ok")
 PNG = b"\x89PNG\r\n\x1a\nfake"
+
+
+class Down(Exception):
+    pass
 
 
 def qemu_img(args):
@@ -74,6 +79,8 @@ def qemu(args):
                                                             "duration_s": 3}})).encode("utf-8"),
         "logs.zip": b"PK\x05\x06" + b"\x00" * 18,  # empty zip
     }
+    if os.environ.get("FAKE_QEMU_RESULT"):  # a result.json to hand back instead of the default one
+        guest_files["result.json"] = Path(os.environ["FAKE_QEMU_RESULT"]).read_bytes()
 
     def qmp(conn):
         conn.sendall(b'{"QMP": {"version": {}, "capabilities": []}}\n')
@@ -95,8 +102,12 @@ def qemu(args):
         if "-Action status" in text:
             state["status_calls"] += 1
             if state["status_calls"] == 1:
-                return json.dumps({"state": "running", "progress": ["Installing as SYSTEM"], "next": 1})
-            return json.dumps({"state": "done" if MODE == "ok" else "failed", "progress": ["Test passed"], "next": 2})
+                return json.dumps({"state": "running", "progress": ["Running the install as SYSTEM (timeout 60 min): x"], "next": 1})
+            if MODE == "reboot" and state["status_calls"] == 2:
+                return json.dumps({"state": "rebooting", "progress": ["Restarting Windows (exit code 3010 = softReboot)"], "next": 2})
+            if MODE == "reboot" and state["status_calls"] in (3, 4):
+                raise Down("guest agent not available")  # Windows is restarting
+            return json.dumps({"state": "failed" if MODE == "fail" else "done", "progress": ["Test passed"], "next": 3})
         return "{}"
 
     def qga(conn):
@@ -109,8 +120,13 @@ def qemu(args):
             if cmd == "guest-get-osinfo":
                 ret = {"pretty-name": "Windows 11 Enterprise Evaluation", "kernel-release": "26100"}
             elif cmd == "guest-exec":
+                try:
+                    out = run_exec(a["path"], a["arg"])
+                except Down as exc:
+                    conn.sendall(json.dumps({"error": {"class": "GenericError", "desc": str(exc)}}).encode() + b"\n")
+                    continue
                 pid = len(state["exec"]) + 100
-                state["exec"][pid] = run_exec(a["path"], a["arg"])
+                state["exec"][pid] = out
                 ret = {"pid": pid}
             elif cmd == "guest-exec-status":
                 ret = {"exited": True, "exitcode": 0, "out-data": base64.b64encode(state["exec"][a["pid"]].encode()).decode()}

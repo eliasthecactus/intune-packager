@@ -128,6 +128,25 @@ def test_test_budget_and_validation(tmp_path: Path, monkeypatch):
     assert r[3] == ("finish", "Accepted.", False)  # a failed test still allows finish (the outcome goes into warnings)
 
 
+def test_user_context_package_is_tested_as_user(tmp_path: Path, monkeypatch):
+    ws = _workspace(tmp_path)
+    user_draft = dict(DRAFT, install_behavior="user", device_restart_behavior="suppress")
+    holder = use_script(monkeypatch, [
+        [("finish", dict(FINISH, **user_draft))],  # user-context packages must be tested too
+        [("test_package", user_draft)],
+        [("finish", dict(FINISH, **user_draft))],
+    ])
+    tester = FakeTester(["passed"])
+    asyncio.run(PackagingAgent(ws, lambda k, m: None, max_steps=10, tester=tester).loop("go"))
+    s = holder["session"]
+    assert s.results[0][2] and "not tested the package yet" in s.results[0][1]
+    assert tester.calls[0][0]["install_behavior"] == "user"
+    assert tester.calls[0][0]["device_restart_behavior"] == "suppress"
+    props = next(x for x in s.tools if x["name"] == "test_package")["parameters"]["properties"]
+    assert "install_behavior" in props and "device_restart_behavior" in props
+    assert "standard user" in s.system and s.results[-1] == ("finish", "Accepted.", False)
+
+
 def test_without_tester_nothing_changes(tmp_path: Path, monkeypatch):
     ws = _workspace(tmp_path)
     holder = use_script(monkeypatch, [[("test_package", DRAFT)], [("finish", FINISH)]])

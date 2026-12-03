@@ -8,7 +8,7 @@ host after the runner's setup script.
 | `build.sh` | Downloads the VirtIO drivers, runs Packer, imports the image (`ip-vmhost image import`) |
 | `windows.pkr.hcl` | Packer template: QEMU/KVM, q35, UEFI, AHCI disk, unattended install, no WinRM/SSH |
 | `autounattend.xml.pkrtpl` | Unattended setup: skips the TPM/Secure Boot check, local admin `tester` with autologon |
-| `setup.ps1` | Runs at the first logon: VirtIO drivers, QEMU guest agent, no Windows Update, no device encryption, optional runtimes, shutdown |
+| `setup.ps1` | Runs at the first logon: VirtIO drivers, QEMU guest agent, no Windows Update, no device encryption, standard user with autologon, optional runtimes, shutdown |
 
 ## Install Packer (Debian/Ubuntu)
 
@@ -54,6 +54,7 @@ If `setup.ps1` fails, the VM stays on and the build ends after the 3 h shutdown 
   use media and licences you are entitled to (e.g. Enterprise/VDA).
 - The test VMs have no TPM and no Secure Boot (the hardware check is skipped during setup). Use
   `ip-vmhost image import ... --tpm --secure-boot` with your own image if you need them.
-- The local account `tester` logs on automatically, so later user-context tests find a logged-on user. Its random
-  password is printed at the end of the build. The VMs have no open ports, so it is only needed when you boot an
-  image by hand.
+- Two local accounts: `tester` (administrator, its random password is printed at the end of the build) and `user`
+  (standard user with a random password, logs on automatically). Tests of apps with install behavior *User*
+  install as `user`, like on a managed device where users are not administrators. The VMs have no open ports, so
+  the passwords are only needed when you boot an image by hand.

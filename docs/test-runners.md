@@ -82,10 +82,33 @@ After the reset the runner waits (*Wait after reset*, default 45 s) and then ret
    `C:\Windows\SystemTemp` and the package folder.
 5. The packager downloads the result and the logs, then removes the task, the unpacked content and the run folder.
 
-### Limits (phase 1)
+### User context
 
-- Only install behavior **System**. Apps with install behavior *User* cannot be tested yet.
-- No reboot: if the install asks for one (3010/1641), detection is checked without rebooting.
+For apps with install behavior *User*, the install, the detection checks and the app start run as the user who is
+logged on to the console, with a standard (not elevated) token in the user's session, like the IME does it.
+The harness starts each of these parts through a scheduled task for that user (no password needed) and keeps
+the SYSTEM task for everything else (snapshots, event log, logs). `HKEY_CURRENT_USER` rules and paths such as
+`%LOCALAPPDATA%` are checked as that user, per-user entries in Programs and Features are compared too, and the
+user's `%TEMP%` goes into the logs.
+
+A user must be logged on during the test, so set up **autologon of a standard user** on the test machine. The
+runner check warns when nobody is logged on; a test without a user fails with a clear message.
+
+### Restarts
+
+The harness restarts Windows when Intune would: exit code *softReboot*/*hardReboot* (3010/1641 by default) with
+the restart behavior *Determine behavior based on return codes* or *App install may force a device restart*,
+or a successful install with *Intune will force a mandatory device restart*. *No specific action* never restarts.
+After the boot a startup trigger continues the test: it checks detection again and goes on with the uninstall
+(which can restart as well). At most 3 restarts per test.
+
+- Detected only after the restart: passed, with a note (Intune checks detection right after the install).
+- An installer that restarts Windows by itself is noticed and reported as a problem, unless the restart behavior
+  is *App install may force a device restart*.
+- The packager waits up to 15 minutes for SSH after a restart.
+
+### Limits
+
 - No live view of the screen. An installer that shows a dialog in session 0 hangs until the timeout; the report
   then lists the processes that were still running.
 - One test at a time per Windows machine.
@@ -174,9 +197,11 @@ Options: `--memory` (MB, default 4096), `--cpus` (2), `--disk-bus sata|virtio` (
 
 ### Limits
 
-- The same limits as for Windows machines apply: install behavior *System* only, no reboots.
-- Screenshots show the console. Installers running as SYSTEM draw on a hidden desktop, so the dialog of a hanging
-  install is usually not visible; the report lists the processes that were still running instead.
+- User context and restarts work as on a Windows machine. The Packer images log on the standard user `user`
+  automatically; a restart is a normal guest reboot, QEMU keeps running and the helper waits for the guest agent.
+- Screenshots show the console: at the end, on errors and every 5 minutes while a test runs. Installers running
+  as SYSTEM draw on a hidden desktop, so the dialog of a hanging install is usually not visible there; user-context
+  installs run on the console, so their dialogs are.
 - x64 Windows only, no ARM64.
 
 ## AI tests while packaging
@@ -204,7 +229,8 @@ exactly the delivered package (a fingerprint over the commands, detection rules,
 package). If the AI changed anything after its last test, the README says the delivered version is not tested.
 The reports of all AI tests are in the zip under `tests/`.
 
-Install behavior *User* cannot be tested yet; the AI is not asked to test such packages.
+This includes packages with install behavior *User* (tested as the logged-on user) and packages that need a
+restart.
 
 ## Writing a runner plugin
 
