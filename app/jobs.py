@@ -14,6 +14,7 @@ from .config import settings
 from .llm import LLMError
 from .output import build_deliverable
 from .remediation import RemediationAgent, build_remediation_deliverable
+from .testing import AgentTester
 
 log = logging.getLogger(__name__)
 
@@ -25,6 +26,8 @@ class Job:
     description: str
     mode: str = "app"  # app | remediation
     bundle_dependencies: bool = False
+    test_runner_id: str | None = None  # the AI tests the package on this runner while packaging
+    test_image: str | None = None
     created: float = field(default_factory=time.time)
     status: str = "queued"  # queued | running | done | failed
     events: list[dict] = field(default_factory=list)
@@ -62,11 +65,13 @@ class JobManager:
         self.root = settings.data_dir / "jobs"
         self.root.mkdir(parents=True, exist_ok=True)
         self._tasks: set[asyncio.Task] = set()
+        self.tests = None  # testing.TestManager, set by the app
 
-    def new_job(self, description: str, mode: str = "app", bundle_dependencies: bool = False) -> Job:
+    def new_job(self, description: str, mode: str = "app", bundle_dependencies: bool = False,
+                test_runner_id: str | None = None, test_image: str | None = None) -> Job:
         job_id = uuid.uuid4().hex
         job = Job(id=job_id, dir=self.root / job_id, description=description, mode=mode,
-                  bundle_dependencies=bundle_dependencies)
+                  bundle_dependencies=bundle_dependencies, test_runner_id=test_runner_id, test_image=test_image)
         Workspace(job.dir)  # creates folders
         self.jobs[job_id] = job
         return job
@@ -86,7 +91,9 @@ class JobManager:
             if remediation:
                 agent = RemediationAgent(ws, job.emit, settings.agent_max_steps)
             else:
-                agent = PackagingAgent(ws, job.emit, settings.agent_max_steps, allow_bundle=job.bundle_dependencies)
+                tester = AgentTester.for_job(self.tests, job, settings.agent_max_tests)
+                agent = PackagingAgent(ws, job.emit, settings.agent_max_steps, allow_bundle=job.bundle_dependencies,
+                                       tester=tester)
             try:
                 files = await agent.prepare()
                 result = await agent.run(job.description, files)
@@ -95,11 +102,15 @@ class JobManager:
                     zip_path, ui = await asyncio.to_thread(build_remediation_deliverable, result, ws.output)
                 else:
                     agent.fallback_logo()
+                    if agent.tester is not None and result.get("feasible"):
+                        result["verification"] = agent.tester.verification(result)
                     job.emit("step", "Building package and documentation")
                     zip_path, ui = await asyncio.to_thread(build_deliverable, result, ws.source, ws.output, ws.logo, job.id)
                     job.logo_path = ws.output / "logo.png" if ws.logo else None
                 job.zip_path = zip_path
                 job.ui = ui
+                if self.tests is not None and job.tests:
+                    await asyncio.to_thread(self.tests.add_finished_to_zip, job)
                 job.status = "done"
                 ready = "Scripts ready" if remediation else "Package ready"
                 job.emit("done", ready if ui["feasible"] else "Finished - see explanation")

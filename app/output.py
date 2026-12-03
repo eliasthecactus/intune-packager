@@ -32,6 +32,13 @@ LABELS = {
         "impact": {"install_fails": "Installation fails", "app_fails": "App does not start / crashes", "feature_limited": "Some features do not work"},
         "provided": {"intune_dependency": "Separate Intune app, add as dependency", "preinstalled": "Normally already on Windows",
                      "vendor_setup": "Installed by the vendor setup in this package", "bundled": "Bundled in this package (on request)"},
+        "tested": "Test on Windows",
+        "ver_passed": "✅ **Passed.** This exact package was installed like Intune does it, detected, uninstalled and then no longer detected on a clean Windows.",
+        "ver_failed": "❌ **Problems found** in the last test of this exact package:",
+        "ver_changed": "⚠️ The package was changed after its last test (test {n}: {status}). The delivered version is **not tested**.",
+        "ver_error": "⚠️ The test could not run: {msg}",
+        "ver_where": "Runner {runner}{image}, test {n}. Reports and logs: `tests/` in this zip.",
+        "ver_runs": "Tests of this package", "ver_status": {"passed": "passed", "failed": "problems found"},
     },
     "de": {
         "title": "Intune Win32-App", "status_ok": "Bereit zum Hochladen", "status_no": "So nicht umsetzbar", "status_failed": "Paketierung fehlgeschlagen - siehe Warnungen",
@@ -56,6 +63,13 @@ LABELS = {
         "impact": {"install_fails": "Installation schlägt fehl", "app_fails": "App startet nicht / stürzt ab", "feature_limited": "Einzelne Funktionen gehen nicht"},
         "provided": {"intune_dependency": "Eigene Intune-App, als Dependency verknüpfen", "preinstalled": "Normalerweise schon in Windows enthalten",
                      "vendor_setup": "Wird vom Hersteller-Setup in diesem Paket installiert", "bundled": "Im Paket enthalten (auf Wunsch)"},
+        "tested": "Test auf Windows",
+        "ver_passed": "✅ **Bestanden.** Genau dieses Paket wurde wie von Intune installiert, erkannt, deinstalliert und danach nicht mehr erkannt, auf einem sauberen Windows.",
+        "ver_failed": "❌ **Probleme gefunden** im letzten Test genau dieses Pakets:",
+        "ver_changed": "⚠️ Das Paket wurde nach dem letzten Test geändert (Test {n}: {status}). Die gelieferte Version ist **nicht getestet**.",
+        "ver_error": "⚠️ Der Test konnte nicht laufen: {msg}",
+        "ver_where": "Runner {runner}{image}, Test {n}. Berichte und Logs: `tests/` in diesem ZIP.",
+        "ver_runs": "Tests dieses Pakets", "ver_status": {"passed": "bestanden", "failed": "Probleme gefunden"},
     },
 }
 
@@ -159,6 +173,27 @@ def _dependencies_md(deps: list[dict], L: dict) -> list[str]:
     return lines
 
 
+def _verification_md(v: dict, L: dict) -> list[str]:
+    lines = [f"## {L['tested']}", ""]
+    status = v.get("status")
+    if status == "error":
+        return lines + [L["ver_error"].format(msg=v.get("message") or "?"), ""]
+    if status == "changed":
+        return lines + [L["ver_changed"].format(n=v.get("test"), status=L["ver_status"].get(v.get("test_status"), "?")), ""]
+    lines.append(L["ver_passed"] if status == "passed" else L["ver_failed"])
+    if status == "failed":
+        lines += [""] + [f"- {i}" for i in v.get("issues") or []]
+    image = f", image `{v['image']}`" if v.get("image") else ""
+    lines += ["", L["ver_where"].format(runner=v.get("runner"), image=image, n=v.get("test")), ""]
+    runs = v.get("runs") or []
+    if len(runs) > 1:
+        lines.append(f"{L['ver_runs']}: " + ", ".join(
+            f"{r['number']}" + (f" (`{r['image']}`)" if r.get("image") else "") + f" {L['ver_status'].get(r['status'], r['status'])}"
+            for r in runs))
+        lines.append("")
+    return lines
+
+
 def build_readme(r: dict, files: list[str], package_name: str | None, script_files: dict[int, str],
                  build_error: str | None = None) -> str:
     lang = (r.get("language") or "en").lower()[:2]
@@ -174,6 +209,8 @@ def build_readme(r: dict, files: list[str], package_name: str | None, script_fil
     if deps:
         # right after the summary: a missing prerequisite is the most likely reason a rollout fails
         lines += _dependencies_md(deps, L)
+    if feasible and isinstance(r.get("verification"), dict):
+        lines += _verification_md(r["verification"], L)
 
     if feasible:
         lines += [f"## {L['app']}", "", "| | |", "|---|---|"]
@@ -308,5 +345,6 @@ def build_deliverable(result: dict, source: Path, output: Path, logo: Path | Non
         "folder": folder,
         "dependencies": result["dependencies"],
         "missing_dependencies": len(missing_dependencies(result["dependencies"])),
+        "verification": result.get("verification"),
     }
     return zip_path, ui

@@ -257,6 +257,9 @@ FINISH_PARAMS = {
             },
         },
         "detection_rules": {"type": "array", "items": DETECTION_RULE},
+        "main_executable": {"type": "string", "description": "full path of the app's main executable on the device after "
+                            "the install, e.g. %ProgramFiles%\\Vendor\\App\\app.exe (empty for drivers, fonts, config-only packages). "
+                            "Tests start it for a few seconds to catch missing runtimes."},
         "dependencies": {"type": "array", "items": DEPENDENCY, "description": "prerequisites the app needs (runtimes, frameworks, other apps)"},
         "notes": {"type": "array", "items": {"type": "string"}, "description": "how the package works, what the scripts do"},
         "warnings": {"type": "array", "items": {"type": "string"}, "description": "important caveats"},
@@ -266,6 +269,49 @@ FINISH_PARAMS = {
     },
     "required": ["feasible", "language", "summary"],
 }
+
+TEST_TOOL = {
+    "name": "test_package",
+    "description": "Install the current source/ on a real, clean Windows exactly like Intune (SYSTEM, 32-bit IME context), "
+                   "check the detection rules before the install, after the install and after the uninstall, start the main "
+                   "executable, and return exit codes, hanging processes, Programs and Features changes and log excerpts. "
+                   "Takes several minutes. Pass the same values you would pass to finish.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "setup_file": {"type": "string"},
+            "install_command": {"type": "string"},
+            "uninstall_command": {"type": "string"},
+            "max_install_minutes": {"type": "integer"},
+            "return_codes": FINISH_PARAMS["properties"]["return_codes"],
+            "detection_rules": {"type": "array", "items": DETECTION_RULE},
+            "main_executable": FINISH_PARAMS["properties"]["main_executable"],
+            "smoke_test_seconds": {"type": "integer", "description": "how long to run the main executable (default 15)"},
+            "image": {"type": "string", "description": "Windows image to test on (see the list in the instructions)"},
+        },
+        "required": ["setup_file", "install_command", "uninstall_command", "detection_rules"],
+    },
+}
+
+TESTING_PROMPT = """
+## Testing on a real Windows (test_package)
+A test runner is available for this job: {runner}. `test_package` installs the current source/ on a clean \
+Windows the way Intune does and tells you what really happened. Use it:
+- Once the package is complete, call test_package with the values you will pass to finish (incl. main_executable \
+when the app has one), before calling finish.
+- When the test finds problems, read the result and the log excerpts, fix the package, the commands or the \
+detection rules and test again. Don't test again without changing something. You have {max_runs} test runs in \
+total for this job; a test takes several minutes.
+- Images: {images}
+- Dependencies: if the package fails on an image without extra runtimes (install error about a missing \
+prerequisite, or the app start reports a loader error / missing DLL / missing .NET), test the same package on \
+the image with runtimes. A pass there confirms the dependency: list it in `dependencies` with the two tests as \
+evidence in `reason`. Do not bundle it to make the test pass (unless the user asked for bundling).
+- A test can only tell what the clean image shows: no domain, no user logged on during the install, no other \
+software. Don't "fix" things that only fail because of that; mention them in `unknowns`.
+- In finish, state the outcome of the last test in `notes`. If the last test still fails and you cannot fix it, \
+say so in `warnings`. Install behavior "user" cannot be tested yet.
+"""
 
 TOOLS: list[dict] = [
     {"name": "list_files", "description": "List files (recursive) under a workspace folder, with sizes.",
@@ -355,8 +401,10 @@ class PackagingAgent:
     tools = TOOLS
     working_message = "AI is working on the package"
 
-    def __init__(self, ws: Workspace, emit: Emit, max_steps: int, allow_bundle: bool = False):
+    def __init__(self, ws: Workspace, emit: Emit, max_steps: int, allow_bundle: bool = False, tester=None):
         self.ws = ws
+        self.tester = tester  # testing.AgentTester or None
+        self.test_runs: list[dict] = []
         self.emit = emit
         self.max_steps = max_steps
         self.allow_bundle = allow_bundle
@@ -366,6 +414,19 @@ class PackagingAgent:
         self.dependency_scan: dict | None = None
         self.system_prompt = self.system_prompt.replace(
             "{bundle_policy}", BUNDLE_POLICY_ALLOWED if allow_bundle else BUNDLE_POLICY_DEFAULT)
+        if tester is not None:
+            images = "; ".join(f"`{i['name']}`" + (f" ({i['description']})" if i.get("description") else "")
+                               + (" [default]" if i["name"] == tester.default_image else "") for i in tester.images)
+            self.system_prompt += TESTING_PROMPT.format(
+                runner=tester.label, max_runs=tester.max_runs,
+                images=images or "only the runner's own Windows (no image choice)")
+            tool = json.loads(json.dumps(TEST_TOOL))
+            names = [i["name"] for i in tester.images]
+            if names:
+                tool["parameters"]["properties"]["image"]["enum"] = names
+            else:
+                tool["parameters"]["properties"].pop("image")
+            self.tools = [t for t in TOOLS if t["name"] != "finish"] + [tool] + [t for t in TOOLS if t["name"] == "finish"]
 
     # ------------------------------------------------------------------ prep
     async def prepare(self) -> list[dict]:
@@ -494,6 +555,17 @@ class PackagingAgent:
             return problems
         if not (r.get("app") or {}).get("name"):
             problems.append("app.name is missing")
+        problems += self.validate_package(r)
+        problems += self.validate_dependencies(r)
+        if self.tester is not None and not self.test_runs and self.tester.max_runs > 0 \
+                and (r.get("install_behavior") or "system") != "user":
+            problems.append("You have not tested the package yet. Call test_package with these values first, fix what it "
+                            "finds, then call finish.")
+        return problems
+
+    def validate_package(self, r: dict) -> list[str]:
+        """What a package needs to be installable and detectable (finish and test_package)."""
+        problems: list[str] = []
         setup = (r.get("setup_file") or "").replace("\\", "/").removeprefix("source/")
         if not setup:
             problems.append("setup_file is missing")
@@ -523,7 +595,6 @@ class PackagingAgent:
             if t in ("file", "registry") and (rule.get("file_method") or rule.get("registry_method")) not in ("exists", "doesNotExist", None) \
                     and not (rule.get("operator") and rule.get("value")):
                 problems.append(f"detection rule {i}: comparison needs operator and value")
-        problems += self.validate_dependencies(r)
         return problems
 
     def validate_dependencies(self, r: dict) -> list[str]:
@@ -564,6 +635,32 @@ class PackagingAgent:
         if handler is None:
             raise ToolError(f"unknown tool '{name}'")
         return await handler(a)
+
+    async def tool_test_package(self, a: dict) -> str:
+        if self.tester is None:
+            raise ToolError("no test runner for this job")
+        if len(self.test_runs) >= self.tester.max_runs:
+            raise ToolError(f"all {self.tester.max_runs} test runs of this job are used. Call finish and describe the "
+                            "last test result in notes/warnings.")
+        draft = dict(a)
+        draft["install_behavior"] = "system"
+        problems = self.validate_package(draft)
+        if problems:
+            raise ToolError("the package is not ready to test:\n- " + "\n- ".join(problems))
+        draft["setup_file"] = (draft.get("setup_file") or "").replace("\\", "/").removeprefix("source/")
+        image = a.get("image") or None
+        names = [i["name"] for i in self.tester.images]
+        if image and image not in names:
+            raise ToolError(f"unknown image '{image}', available: {', '.join(names) or 'none'}")
+        image = image or (self.tester.default_image if names else None)
+        number = len(self.test_runs) + 1
+        self.emit("step", f"Testing the package on {self.tester.label}" + (f" ({image})" if image else "")
+                  + f", test {number} of max. {self.tester.max_runs}")
+        summary, status = await self.tester.run(draft, image, lambda msg: self.emit("tool", msg))
+        self.test_runs.append({"image": image, "status": status})
+        self.emit("step", f"Test {number}: " + {"passed": "passed", "failed": "found problems"}.get(status, "could not run"))
+        left = self.tester.max_runs - len(self.test_runs)
+        return summary + f"\n\n({left} test run(s) left for this job.)"
 
     async def tool_list_files(self, a: dict) -> str:
         base = self.ws.resolve(a.get("path") or "source")

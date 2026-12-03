@@ -80,6 +80,15 @@
               separate Intune dependencies instead of being packed into this app.</span></span>
         </label>
 
+        <div id="autotest-wrap" class="autotest" hidden>
+          <label for="autotest-runner" class="label">Test while packaging</label>
+          <div class="row wrap">
+            <select id="autotest-runner"><option value="">Don't test</option></select>
+            <select id="autotest-image" aria-label="Image" hidden></select>
+          </div>
+          <p class="muted small" id="autotest-hint"></p>
+        </div>
+
         <div class="row between wrap">
           <span class="muted small" id="limit-hint"></span>
           <button type="submit" id="submit" class="primary">Create package</button>

@@ -1,7 +1,8 @@
 # Concept: VM test worker
 
-> Status: **phases 1 and 2 implemented** as plugin-based test runners: *Windows machine* and *Linux VM host*
-> (see [test-runners.md](test-runners.md)). The agent loop is next.
+> Status: **phases 1 to 3 implemented**: plugin-based test runners (*Windows machine*, *Linux VM host*) and the
+> agent loop, where the AI tests its own package while packaging (see [test-runners.md](test-runners.md)).
+> Phase 4 (extras) is open.
 >
 > Change against the first version of this concept: the packager **connects to runners over SSH** instead of
 > workers pulling jobs. Runners are added on the settings page (host, user, generated key, test), which needs no
@@ -11,6 +12,9 @@
 > instead of a libvirt-python worker; libvirt only provides the isolated NAT network. The test inside the VM uses
 > the same PowerShell harness as the Windows machine runner, started through the guest agent. The sections below
 > are the original concept; where they differ, [test-runners.md](test-runners.md) describes what is built.
+>
+> Changes in phase 3: the tool is called `test_package`, the number of test runs per job is configurable
+> (`AGENT_MAX_TESTS`, default 3), and the user picks the runner and image per job on the upload form.
 
 The packager builds Intune Win32 apps without ever executing the installer. Everything it knows comes from
 static analysis and web research, so every result carries the note "test on a pilot device". The VM test
@@ -157,8 +161,8 @@ Faster starts (later): save a booted VM's memory state once and restore it per r
 |---|---|---|
 | 1. Runner foundation | Plugin registry, settings page with admin key, encrypted secrets, generated SSH keys, host-key pinning, PowerShell harness (SYSTEM, 32-bit, detection, uninstall, ARP/service diff, logs), *Run test* on the result page, report in UI and zip, runner type *Windows machine* with reset via URL or SSH command | **done** |
 | 2. Linux VM host | Runner type for Debian/Ubuntu + QEMU/KVM: setup script, `ip-vmhost` helper (forced SSH command), Packer images (`win11-bare`, `win11-runtimes`), qcow2 overlays, package CD, guest agent, isolated network, screenshots, parallel slots, image choice per test | **done** |
-| 3. Agent loop | `test_in_vm` tool, "test automatically" option, max. two rounds, bare vs runtimes comparison to confirm dependencies, app smoke test | next |
-| 4. Extras | User-context installs, reboots, Windows Sandbox mode (needs a spike), pull-based agent for hosts behind NAT, live console, Hyper-V / Proxmox runner types, end-to-end check in a real Intune test tenant | planned |
+| 3. Agent loop | `test_package` tool, "test while packaging" option (runner and image per job), max. test runs per job (`AGENT_MAX_TESTS`), bare vs runtimes comparison to confirm dependencies, app smoke test with loader errors, verification of the delivered package in README and UI | **done** |
+| 4. Extras | User-context installs, reboots, Windows Sandbox mode (needs a spike), pull-based agent for hosts behind NAT, live console, Hyper-V / Proxmox runner types, end-to-end check in a real Intune test tenant | next |
 
 ## Open questions
 

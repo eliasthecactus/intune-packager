@@ -96,3 +96,37 @@ $env:ProgramFiles = 'C:\Program Files'; ${env:ProgramFiles(x86)} = 'C:\Program F
 @{ wow = (Expand-DetectionPath '%ProgramFiles%\Acme' $true); native = (Expand-DetectionPath '%ProgramFiles%\Acme' $false) } | ConvertTo-Json -Compress
 """)
     assert r == {"wow": "C:\\Program Files (x86)\\Acme", "native": "C:\\Program Files\\Acme"}
+
+
+def test_loader_error_codes(tmp_path: Path):
+    r = pwsh(tmp_path, r"""
+@{
+  dll = (Get-LoaderError -1073741515)
+  dll_unsigned = (Get-LoaderError 3221225781)
+  arch = (Get-LoaderError -1073741701)
+  net = (Get-LoaderError -2147450730)
+  ok = ($null -eq (Get-LoaderError 0))
+  other = ($null -eq (Get-LoaderError 1))
+  none = ($null -eq (Get-LoaderError $null))
+} | ConvertTo-Json -Compress
+""")
+    assert "DLL was not found" in r["dll"] and r["dll"] == r["dll_unsigned"]
+    assert "32/64-bit" in r["arch"] and "framework" in r["net"]
+    assert r["ok"] and r["other"] and r["none"]
+
+
+def test_smoke_test_states(tmp_path: Path):
+    """Process handling of the app start test (event log and taskkill are Windows-only and stubbed)."""
+    r = pwsh(tmp_path, r"""
+function Get-WinEvent { }
+function Stop-Tree([int]$RootId) { Stop-Process -Id $RootId -Force }
+function Start-Sleep { }
+@{
+  running = (Invoke-SmokeTest @{ path = '/bin/sleep'; arguments = '30'; seconds = 3 })
+  exited = (Invoke-SmokeTest @{ path = '/bin/sh'; arguments = '-c "exit 4"'; seconds = 5 })
+  missing = (Invoke-SmokeTest @{ path = '/nope/app.exe' })
+} | ConvertTo-Json -Compress -Depth 4
+""")
+    assert r["running"]["ok"] and r["running"]["still_running"] and r["running"]["ran_s"] >= 3
+    assert r["exited"]["ok"] and r["exited"]["exit_code"] == 4 and not r["exited"]["still_running"]
+    assert not r["missing"]["ok"] and "does not exist" in r["missing"]["problem"]

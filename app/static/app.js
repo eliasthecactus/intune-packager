@@ -34,6 +34,38 @@ const MODES = {
   },
 };
 
+// "Test while packaging": the AI tests its package on a runner and fixes what fails
+let autotestRunners = [];
+async function loadAutotest() {
+  try { autotestRunners = await api("/api/test-runners"); } catch { autotestRunners = []; }
+  const sel = $("autotest-runner");
+  sel.innerHTML = '<option value="">Don\'t test</option>';
+  autotestRunners.forEach((r) => {
+    const o = document.createElement("option");
+    o.value = r.id;
+    o.textContent = `${r.name} · ${r.online ? "online" : r.checked ? "offline" : "not checked"}`;
+    sel.appendChild(o);
+  });
+  const saved = store.get("autotest");
+  if (saved && autotestRunners.some((r) => r.id === saved)) sel.value = saved;
+  syncAutotestImages();
+  $("autotest-hint").textContent = `The AI installs its package on the runner like Intune does, fixes what fails and tests again (max. ${cfg.agent_max_tests} tests, a few minutes each). With several images it can confirm missing runtimes.`;
+  $("autotest-wrap").hidden = mode !== "app" || !autotestRunners.length;
+}
+function syncAutotestImages() {
+  const r = autotestRunners.find((x) => x.id === $("autotest-runner").value) || {};
+  const images = r.images || [];
+  const sel = $("autotest-image");
+  sel.innerHTML = "";
+  images.forEach((name) => { const o = document.createElement("option"); o.value = name; o.textContent = name; sel.appendChild(o); });
+  const saved = store.get("autotestImage");
+  if (saved && images.includes(saved)) sel.value = saved;
+  else if (r.default_image && images.includes(r.default_image)) sel.value = r.default_image;
+  sel.hidden = images.length < 2;
+}
+$("autotest-runner").addEventListener("change", () => { store.set("autotest", $("autotest-runner").value); syncAutotestImages(); });
+$("autotest-image").addEventListener("change", () => store.set("autotestImage", $("autotest-image").value));
+
 function setMode(m) {
   mode = m;
   store.set("mode", m);
@@ -46,6 +78,7 @@ function setMode(m) {
   $("description").placeholder = t.placeholder;
   $("desc-optional").hidden = m !== "app";
   $("bundle-wrap").hidden = m !== "app";
+  $("autotest-wrap").hidden = m !== "app" || !autotestRunners.length;
   $("submit").textContent = t.submit;
   $("form-error").hidden = true;
 }
@@ -97,6 +130,7 @@ async function boot() {
     $("config-error").textContent = "AI provider not configured: " + cfg.config_errors.join("; ");
   }
   if (cfg.auth_required && !cfg.authenticated) { show("login"); $("login-key").focus(); return; }
+  loadAutotest();
   const jobId = store.get("jobId");
   if (jobId) { startPolling(jobId); return; }
   show("new-job");
@@ -202,6 +236,10 @@ $("job-form").addEventListener("submit", (e) => {
   const fd = new FormData();
   fd.append("mode", mode);
   if (mode === "app" && $("bundle-deps").checked) fd.append("bundle_dependencies", "1");
+  if (mode === "app" && !$("autotest-wrap").hidden && $("autotest-runner").value) {
+    fd.append("test_runner", $("autotest-runner").value);
+    if (!$("autotest-image").hidden) fd.append("test_image", $("autotest-image").value);
+  }
   fd.append("description", description);
   fd.append("paths", JSON.stringify(files.map((f) => f.path)));
   files.forEach((f) => fd.append("files", f.file, f.file.name));

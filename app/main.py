@@ -41,6 +41,7 @@ async def lifespan(_app: FastAPI):
     manager = JobManager()
     store = Store(settings.data_dir / "packager.db", load_fernet(settings.secret_key, settings.data_dir))
     tests = TestManager(store)
+    manager.tests = tests
     cleanup = asyncio.create_task(manager.cleanup_loop())
     errors = settings.config_errors()
     log.info("Provider: %s%s", settings.provider_summary(), f" (NOT CONFIGURED: {'; '.join(errors)})" if errors else "")
@@ -103,6 +104,7 @@ async def config(request: Request):
         "max_upload_mb": settings.max_upload_mb,
         "admin_required": bool(settings.admin_key),
         "admin": is_authenticated(request) and is_admin(request),
+        "agent_max_tests": settings.agent_max_tests,
     }
 
 
@@ -165,6 +167,14 @@ async def create_job(request: Request):
     description = str(form.get("description") or "")[:20000]
     mode = "remediation" if form.get("mode") == "remediation" else "app"
     bundle = mode == "app" and str(form.get("bundle_dependencies") or "") in ("1", "true", "on")
+    test_runner = str(form.get("test_runner") or "") if mode == "app" else ""
+    test_image = str(form.get("test_image") or "") or None
+    if test_runner and (not re.fullmatch(r"[0-9a-f]{12}", test_runner) or not tests.runner_choice(test_runner)):
+        await form.close()
+        raise HTTPException(400, "The selected test runner does not exist")
+    if test_image and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,39}", test_image):
+        await form.close()
+        raise HTTPException(400, "Invalid image name")
     uploads = [f for f in form.getlist("files") if isinstance(f, UploadFile)]
     try:
         paths = json.loads(str(form.get("paths") or "[]"))
@@ -177,7 +187,7 @@ async def create_job(request: Request):
         await form.close()
         raise HTTPException(400, "Upload files or describe what you need (or both)")
 
-    job = manager.new_job(description, mode, bundle)
+    job = manager.new_job(description, mode, bundle, test_runner or None, test_image if test_runner else None)
     source = job.dir / "source"
     total = 0
     try:
