@@ -195,7 +195,10 @@ addresses are blocked (SSRF protection) unless `ALLOW_PRIVATE_URLS=true`.
 | `MAX_CONCURRENT_JOBS` | 2 | Further jobs wait in a queue |
 | `AGENT_MAX_STEPS` | 60 | AI tool-call rounds per job |
 | `JOB_TTL_HOURS` | 24 | Results are deleted afterwards |
-| `DATA_DIR` | `./data` (`/data` in Docker) | Job storage |
+| `DATA_DIR` | `./data` (`/data` in Docker) | Job storage, runner settings (`packager.db`) |
+| `ADMIN_KEY` | empty | Key for the settings page (test runners). Empty = the access key is enough |
+| `SECRET_KEY` | empty | Encrypts runner secrets. Empty = a key file `DATA_DIR/secret.key` is created |
+| `TEST_MAX_MINUTES` | 180 | Upper limit for one test run |
 
 Jobs are kept in memory, so a restart forgets running and finished jobs.
 
@@ -208,10 +211,18 @@ Jobs are kept in memory, so a restart forgets running and finished jobs.
   generated scripts before you deploy them.**
 - Every result is AI-generated. Test it on a pilot device before deploying broadly.
 
+## Test on a real Windows
+
+Add a **test runner** under *Settings* and every finished package gets a *Run test* button. The runner installs
+the package on a Windows machine the way Intune does (SYSTEM, session 0, 32-bit context), checks the detection
+rules, uninstalls it, checks again and shows a report with exit codes, changes and logs. The report is added to
+the zip. Runners are plugins; today there is *Windows machine* (a PC or VM you provide, over SSH, optionally
+reset to a snapshot before each test). See [docs/test-runners.md](docs/test-runners.md).
+
 ## Roadmap
 
-- **VM test worker**: install every generated package in a disposable Windows VM (QEMU/KVM on Debian), check
-  detection, uninstall and report back to the agent, so results are tested before they reach a pilot device.
+- **Linux VM host runner**: a Debian host with QEMU/KVM that starts a fresh Windows VM for every test.
+- **Agent loop**: let the AI test its own package and fix it, and confirm dependencies on a bare image.
   See the [concept and roadmap](docs/vm-test-worker.md).
 
 ## License

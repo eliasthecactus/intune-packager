@@ -191,3 +191,66 @@ summary { cursor: pointer; font-weight: 600; }
 .deps li { margin: 6px 0; overflow-wrap: anywhere; }
 .deps .impact { font-size: .78rem; font-weight: 600; color: var(--warn); white-space: nowrap; }
 .deps a { display: inline-block; margin-top: 2px; }
+
+/* ---------------------------------------------------------------- test runners */
+#settings-btn { font-size: .9rem; }
+.narrow-form { max-width: 380px; }
+.link.danger { color: var(--err); }
+.pill { display: inline-flex; align-items: center; gap: 6px; font-size: .75rem; font-weight: 600; padding: 2px 9px;
+  border-radius: 999px; background: var(--code-bg); color: var(--muted); white-space: nowrap; }
+.pill.ok { background: var(--ok-soft); color: var(--ok); }
+.pill.err { background: var(--err-soft); color: var(--err); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.pill.run { background: var(--accent-soft); color: var(--accent); }
+.pill .spinner { width: 10px; height: 10px; margin: 0; border-width: 2px; }
+
+.runner-list { list-style: none; padding: 0; margin: 12px 0 0; border: 1px solid var(--border); border-radius: 10px; }
+.runner-list li { padding: 12px 14px; }
+.runner-list li + li { border-top: 1px solid var(--border); }
+.runner-list .empty { text-align: center; padding: 22px 14px; }
+.runner { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; }
+.runner-main { min-width: 0; flex: 1 1 280px; overflow-wrap: anywhere; }
+.runner-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.runner-actions { display: flex; gap: 8px; align-items: center; }
+.runner-actions button { padding: 6px 12px; font-size: .85rem; }
+.warn-list { margin: 6px 0 0; padding-left: 1.1em; color: var(--warn); }
+
+.editor { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--border); }
+.editor h2 { font-size: 1.1rem; margin: 0 0 10px; }
+.editor h3 { font-size: 1rem; margin: 0 0 6px; }
+.type-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+.type-card { display: flex; flex-direction: column; gap: 4px; text-align: left; background: var(--card); color: var(--text);
+  border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; font: inherit; cursor: pointer;
+  align-items: flex-start; justify-content: flex-start; }
+.type-card:hover { border-color: var(--accent); }
+.type-card.selected { border: 2px solid var(--accent); padding: 11px 13px; }
+.type-card ul { margin: 6px 0 0; padding-left: 1.1em; color: var(--muted); }
+.runner-form fieldset { border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px 14px; margin: 0;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; min-width: 0; }
+.runner-form legend { font-weight: 600; padding: 0 6px; }
+.field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.field .label { margin-bottom: 0; font-size: .9rem; }
+.field input, .field select, .field textarea { width: 100%; }
+.field textarea { min-height: 60px; }
+.field .check { gap: 6px; align-items: center; }
+.field .check input { margin-top: 0; }
+
+.key-panel { margin-top: 18px; padding: 14px; border-radius: 10px; background: var(--bg); display: flex; flex-direction: column; gap: 10px; }
+.key-panel p { margin: 0; }
+.key-panel .item { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--card); min-width: 0; }
+.key-panel .k { font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin-bottom: 4px;
+  display: flex; justify-content: space-between; gap: 8px; }
+.key-panel .v { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .82rem; overflow-wrap: anywhere; }
+.key-panel pre.v { max-height: 320px; overflow: auto; white-space: pre; overflow-wrap: normal; background: var(--code-bg);
+  border-radius: 8px; padding: 10px 12px; margin: 0 0 8px; }
+
+.tests { margin: 4px 0 18px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; }
+.tests h2 { font-size: 1.05rem; margin: 0 0 8px; }
+.test-start select { flex: 1 1 260px; min-width: 0; }
+.test-card { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.test-card .markdown { margin-top: 6px; }
+.test-card details { margin-top: 10px; padding-top: 8px; }
+.field input[type=text], .field input[type=number], .field select, .test-start select {
+  font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+}
+.field select:focus, .field input:focus, .test-start select:focus { outline: 2px solid var(--accent); outline-offset: 2px; }

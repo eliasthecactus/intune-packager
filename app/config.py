@@ -68,6 +68,13 @@ class Settings:
     max_concurrent_jobs: int = field(default_factory=lambda: _int("MAX_CONCURRENT_JOBS", 2))
     job_ttl_hours: int = field(default_factory=lambda: _int("JOB_TTL_HOURS", 24))
 
+    # --- Test runners ----------------------------------------------------------
+    # Key for the settings page (runners hold credentials). Empty = the normal access key is enough.
+    admin_key: str | None = field(default_factory=lambda: _env("ADMIN_KEY"))
+    # Encrypts runner secrets (SSH keys, tokens) at rest. Empty = a key file in DATA_DIR is created.
+    secret_key: str | None = field(default_factory=lambda: _env("SECRET_KEY"))
+    test_max_minutes: int = field(default_factory=lambda: _int("TEST_MAX_MINUTES", 180))
+
     def provider_summary(self) -> str:
         if self.llm_provider == "openrouter":
             return f"OpenRouter · {self.openrouter_model}"

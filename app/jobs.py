@@ -34,6 +34,7 @@ class Job:
     zip_path: Path | None = None
     logo_path: Path | None = None
     finished: float | None = None
+    tests: list = field(default_factory=list)  # testing.TestRun
 
     def emit(self, kind: str, message: str) -> None:
         self.events.append({"i": len(self.events), "t": round(time.time() - self.created, 1), "type": kind, "msg": message})
