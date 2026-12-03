@@ -12,13 +12,12 @@ import json
 import re
 import shlex
 import time
-import zipfile
 from pathlib import Path
 
 import asyncssh
 
 from . import ssh
-from .base import CheckResult, Emit, Field, RunnerContext, RunnerError, RunnerPlugin
+from .base import CheckResult, Emit, Field, Live, RunnerContext, RunnerError, RunnerPlugin, add_screenshots
 
 HERE = Path(__file__).parent
 HELPER = HERE / "vmhost" / "ip-vmhost"
@@ -200,7 +199,7 @@ class VmHostRunner(RunnerPlugin):
 
     # ---------------------------------------------------------------- test
     async def run_test(self, ctx: RunnerContext, run_id: str, spec: dict, package_zip: Path, out_dir: Path,
-                       emit: Emit) -> dict:
+                       emit: Emit, live: Live | None = None) -> dict:
         image = spec.get("image") or ctx.value("image", "win11-bare")
         if not IMAGE_RE.match(str(image)):
             raise RunnerError(f"invalid image name {image!r}")
@@ -228,7 +227,7 @@ class VmHostRunner(RunnerPlugin):
                         raise RunnerError(f"The VM host stayed busy for {BUSY_WAIT_MINUTES} minutes: {exc}") from None
                     await asyncio.sleep(30)
 
-            limit = 60 * (int(spec.get("max_install_minutes") or 60) * 2 + 40)  # + boot, copy, logs
+            limit = 60 * (int(spec.get("max_install_minutes") or 60) * 2 + 75)  # + boot, copy, restarts, logs
             deadline = time.monotonic() + limit
             offset, status = 0, {}
             while time.monotonic() < deadline:
@@ -247,6 +246,8 @@ class VmHostRunner(RunnerPlugin):
                 offset = int(status.get("next") or offset)
                 if status.get("state") not in ("queued", "running"):
                     break
+                if live and status.get("screen") and live.wanted():  # "screen": the VM has started
+                    await self._live_screenshot(conn, run_id, live)
             else:
                 await self._call(conn, "abort", run_id)
                 raise RunnerError(f"the test did not finish within {limit // 60} minutes and was aborted")
@@ -278,12 +279,16 @@ class VmHostRunner(RunnerPlugin):
                 pass
             conn.close()
 
+    _add_screenshots = staticmethod(add_screenshots)
+
     @staticmethod
-    def _add_screenshots(out_dir: Path, shots: list[str]) -> None:
-        """Screenshots go into logs.zip, so the existing download and the job zip contain them."""
-        with zipfile.ZipFile(out_dir / "logs.zip", "a", zipfile.ZIP_STORED) as zf:
-            present = set(zf.namelist())
-            for name in shots:
-                if f"screenshots/{name}" not in present:
-                    zf.write(out_dir / name, f"screenshots/{name}")
-                (out_dir / name).unlink(missing_ok=True)
+    async def _live_screenshot(conn, run_id: str, live: Live) -> None:
+        """The VM console right now (QMP screendump on the host), for the live view."""
+        live.tried()
+        try:
+            res = await conn.run(f"ip-vmhost screen {shlex.quote(run_id)}", check=False, timeout=60, encoding=None,
+                                 stdin=asyncssh.DEVNULL)
+        except (OSError, asyncssh.Error):
+            return
+        if res.exit_status == 0 and res.stdout:
+            live.put(bytes(res.stdout))

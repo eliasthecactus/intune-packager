@@ -21,6 +21,12 @@ def generate_keypair(comment: str) -> tuple[str, str]:
 
 
 def fingerprint(public_key_line: str) -> str:
+    """Fingerprint of a pinned SSH host key, or of a pinned TLS certificate (PEM)."""
+    if public_key_line.startswith("-----BEGIN CERTIFICATE"):
+        import hashlib
+        import ssl
+        digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(public_key_line)).hexdigest().upper()
+        return "SHA256 " + ":".join(digest[i:i + 2] for i in range(0, len(digest), 2))
     try:
         return asyncssh.import_public_key(public_key_line).get_fingerprint()
     except (asyncssh.KeyImportError, ValueError):

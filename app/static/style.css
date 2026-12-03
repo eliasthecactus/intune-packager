@@ -257,3 +257,6 @@ summary { cursor: pointer; font-weight: 600; }
   font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
 }
 .field select:focus, .field input:focus, .test-start select:focus { outline: 2px solid var(--accent); outline-offset: 2px; }
+.test-card details.live { margin-top: 12px; }
+.test-card details.live summary { cursor: pointer; font-size: .9rem; }
+.live-body img { display: block; width: 100%; height: auto; margin-top: 8px; border: 1px solid var(--border); border-radius: 8px; background: #000; }

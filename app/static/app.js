@@ -280,6 +280,8 @@ function startPolling(jobId) {
   eventCount = 0;
   allEvents = [];
   $("events").innerHTML = "";
+  $("working-live").innerHTML = "";
+  $("working-live").hidden = true;
   show("progress");
   clearTimeout(pollTimer);
   poll(jobId);
@@ -300,6 +302,7 @@ async function poll(jobId) {
   $("elapsed").textContent = fmtTime(data.elapsed);
   if (data.status === "done") { renderResult(jobId, data); return; }
   if (data.status === "failed") { renderFailed(data); return; }
+  if (window.renderWorkingLive) window.renderWorkingLive(jobId);
   pollTimer = setTimeout(() => poll(jobId), 1500);
 }
 

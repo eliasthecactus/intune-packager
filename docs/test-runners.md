@@ -16,6 +16,7 @@ Runners are plugins. Built in today:
 |---|---|---|
 | Windows machine | available | A Windows PC or VM you provide, reached over SSH |
 | Linux VM host | available | A Debian/Ubuntu host with QEMU/KVM that starts a fresh Windows VM for every test |
+| Proxmox VE | available, not yet tried on a real cluster | Clones a Windows template on your Proxmox VE for every test, over the API |
 
 ## Settings page
 
@@ -109,8 +110,8 @@ After the boot a startup trigger continues the test: it checks detection again a
 
 ### Limits
 
-- No live view of the screen. An installer that shows a dialog in session 0 hangs until the timeout; the report
-  then lists the processes that were still running.
+- An installer that shows a dialog in session 0 hangs until the timeout; the report then lists the processes that
+  were still running. The [live view](#live-view) shows the user's desktop, not session 0.
 - One test at a time per Windows machine.
 
 ## Linux VM host
@@ -204,6 +205,119 @@ Options: `--memory` (MB, default 4096), `--cpus` (2), `--disk-bus sata|virtio` (
   installs run on the console, so their dialogs are.
 - x64 Windows only, no ARM64.
 
+## Proxmox VE
+
+Every test runs in a **fresh clone of a Windows template VM** on your Proxmox VE. The packager only talks to the
+Proxmox API with an API token; nothing is installed on the nodes. Like on the Linux VM host, several tests can run
+in parallel and users can pick the template per test.
+
+> This runner was developed against a simulated Proxmox API. It has not run on a real cluster yet; please report
+> what does not work.
+
+### What it needs
+
+- Proxmox VE 8 or 9, its API (port 8006) reachable from the packager.
+- One or more Windows template VMs with the QEMU guest agent installed and the guest agent option on. For
+  user-context tests the template needs a standard user that logs on automatically. The Packer images do both
+  (next section).
+- An ISO storage on the node (default `local`) for the package CD of each test.
+- Ideally a bridge or VLAN for the test VMs with internet access and no access to your LAN.
+
+### How it works
+
+```
+packager ──HTTPS, API token──► Proxmox VE API
+                                ├─ ISO with harness, spec and package (on the ISO storage)
+                                ├─ clone of the template (linked), in the pool intune-packager
+                                └─ Windows VM ◄── QEMU guest agent (SYSTEM)
+                                     └─ Invoke-PackageTest.ps1, the same harness as everywhere
+```
+
+- The packager builds a small ISO with the harness, the test spec and the package, uploads it, clones the template
+  (a linked clone unless *Full clones* is on) into the pool, attaches the ISO as a CD, tags the clone
+  `intune-packager` and starts it. With *Network bridge* set, the clone's first network card is moved to that
+  bridge.
+- When the guest agent answers, the packager copies the harness from the CD and starts the test through the guest
+  agent, then polls the progress. User context and restarts work as on a Windows machine; while Windows restarts,
+  the guest agent is away and the runner waits.
+- At the end it takes a screenshot of the user's desktop, reads the result and the logs through the guest agent,
+  stops the clone, deletes it with its disks and deletes the ISO. With *Keep the VMs of failed tests*, a failed
+  test leaves the stopped clone in the pool (CD removed) for troubleshooting; delete it yourself.
+- **Test connection** warns about leftover `ipr-…` VMs in the pool.
+
+### Security
+
+- The setup script creates the user `ipr-packager@pve` with the token `packager` and two roles. On the pool, the
+  ISO storage and the storages of the templates: create, configure (CD, disk, network, options), start, stop and
+  delete VMs, use the guest agent, upload and delete ISOs. On each template only `VM.Audit` and `VM.Clone`: the
+  token can read and clone them, not change or delete them. VMs outside the pool are out of reach.
+- The token has privilege separation off, so it has exactly the user's rights above, nothing more.
+- The guest agent runs commands as SYSTEM inside the clones only. The packager never needs a password of the VMs.
+- The API certificate is pinned on the first **Test connection** (TLS setting *Pin*), like the SSH host keys of the
+  other runners. If Proxmox gets a new certificate, click *Forget* next to *Trusted keys* in the runner's settings and test again. With
+  a certificate from a trusted CA, choose *Verify against trusted CAs*.
+- The packager does not isolate the network itself (unlike the VM host's `ipr-isolated`). Put the test VMs on a
+  separate bridge or VLAN, or use the Proxmox firewall (the clones are tagged `intune-packager`).
+
+### Templates
+
+Build the image with the Packer template, but keep the disk instead of importing it into `ip-vmhost` (any Linux
+with KVM works, a Proxmox node too: `apt install packer xorriso` after adding HashiCorp's apt repository):
+
+```bash
+git clone https://github.com/eliasthecactus/intune-packager.git && cd intune-packager/vmhost/packer
+sudo ./build.sh --iso /srv/iso/Win11_Enterprise_Eval_x64.iso --output /srv/images                     # -> win11-bare.qcow2
+sudo ./build.sh --iso /srv/iso/Win11_Enterprise_Eval_x64.iso --output /srv/images --variant runtimes  # -> win11-runtimes.qcow2
+```
+
+Then on the node, create a template from it (UEFI, SATA disk, VirtIO network, as built):
+
+```bash
+qm create 9000 --name win11-bare --ostype win11 --machine q35 --bios ovmf --cpu host --cores 2 --memory 4096 \
+  --efidisk0 local-lvm:1,efitype=4m,pre-enrolled-keys=0 --sata0 local-lvm:0,import-from=/srv/images/win11-bare.qcow2 \
+  --boot order=sata0 --net0 virtio,bridge=vmbr9 --agent enabled=1
+qm template 9000
+```
+
+Any other Windows VM works too: install the QEMU guest agent and the VirtIO drivers, turn the guest agent option
+on, add a standard user with autologon for user-context tests and turn Windows Update off, then convert it to a
+template. For full clones it does not have to be a template.
+
+### Setting it up
+
+1. Create the templates (above).
+2. Settings → **Add runner** → *Proxmox VE*. Enter the API URL, the node with the templates and one line per
+   template (`win11-bare = 9000  Windows 11, nothing extra`). Keep the token ID. Save.
+3. **Show setup script**, read it and run it once as root on that node: `bash setup-<name>.sh`. It prints the token
+   secret once; paste it into the runner (**Edit** → *API token secret*). Run the script again after adding
+   templates or changing the pool, storages or bridge (an existing token is kept).
+4. **Test connection**. It pins the certificate, lists the templates and reports templates without the guest agent
+   option, a missing ISO storage and leftover test VMs.
+
+### Limits
+
+- One node: the clones run on the node that holds the templates.
+- The final screenshot and the live view show the desktop of the logged-on user (taken by the harness), not the
+  console, so a VM that does not boot to the desktop has no picture. Look at the console in Proxmox instead (keep
+  the VM with *Keep the VMs of failed tests*).
+- x64 Windows only.
+
+## Live view
+
+While a test runs, its card on the result page has **Show the screen**; tests the AI runs while packaging show it
+on the *Working on it* page. While it is open, the runner takes a picture about every 10 seconds. Nothing is taken
+when nobody watches, and only the latest picture is kept, in memory. The screenshots in `logs.zip` are separate.
+
+| Runner | What you see |
+|---|---|
+| Windows machine | The desktop of the logged-on user (the harness takes it through a task as that user) |
+| Linux VM host | The VM console (QEMU screendump), from the moment the VM is started: boot, logon screen, desktop |
+| Proxmox VE | The desktop of the logged-on user, through the guest agent |
+
+Installers running as SYSTEM draw on a hidden desktop, so their dialogs are not in the picture; user-context
+installs are. The VM host needs helper version 3 for the live view: run the setup script again after updating
+the packager (the check warns when the versions differ).
+
 ## AI tests while packaging
 
 On the upload form, *Test while packaging* picks a runner (and an image, if the runner has several). The AI then
@@ -238,3 +352,6 @@ A runner type is a subclass of `app.runners.RunnerPlugin`: it declares its form 
 the form from them), its requirements, `check()` and `run_test()`. Register it in `app/runners/__init__.py`, or
 ship it as a separate Python package with an entry point in the group `intune_packager.runners`. Reuse the
 harness (`app/runners/harness/Invoke-PackageTest.ps1`) inside Windows, so every runner reports the same result.
+For the live view, accept the optional `live` argument of `run_test()`: when `live.wanted()` is true, call
+`live.tried()`, take a PNG and pass it to `live.put()`. The harness action `screenshot` (with `-Inline` for base64
+output) takes one of the user's desktop.

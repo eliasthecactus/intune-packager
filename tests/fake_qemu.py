@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 MODE = os.environ.get("FAKE_QEMU_MODE", "ok")
+RUNNING_POLLS = int(os.environ.get("FAKE_QEMU_RUNNING_POLLS", "1"))
 PNG = b"\x89PNG\r\n\x1a\nfake"
 
 
@@ -103,6 +104,8 @@ def qemu(args):
             state["status_calls"] += 1
             if state["status_calls"] == 1:
                 return json.dumps({"state": "running", "progress": ["Running the install as SYSTEM (timeout 60 min): x"], "next": 1})
+            if state["status_calls"] <= RUNNING_POLLS:  # the install takes a while (live view tests)
+                return json.dumps({"state": "running", "progress": [], "next": 1})
             if MODE == "reboot" and state["status_calls"] == 2:
                 return json.dumps({"state": "rebooting", "progress": ["Restarting Windows (exit code 3010 = softReboot)"], "next": 2})
             if MODE == "reboot" and state["status_calls"] in (3, 4):

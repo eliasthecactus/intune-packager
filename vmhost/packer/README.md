@@ -1,7 +1,8 @@
 # Windows test images (Packer)
 
 Builds the golden images for the *Linux VM host* test runner and imports them into `ip-vmhost`. Run it on the VM
-host after the runner's setup script.
+host after the runner's setup script. With `--output DIR` it only builds the qcow2 disk, for example for a
+*Proxmox VE* template (any Linux with KVM, Packer, QEMU, OVMF and xorriso works, a Proxmox node too).
 
 | File | Purpose |
 |---|---|
@@ -39,6 +40,7 @@ sudo ./build.sh --iso /srv/iso/Win11_x64.iso --edition "Windows 11 Pro" --key <g
 | `--key` | none | Product key, if the media need one |
 | `--sha256` | none | Checksum of the ISO |
 | `--locale`, `--timezone` | `en-US`, `UTC` | e.g. `de-CH`, `W. Europe Standard Time` |
+| `--output` | none | Keep `DIR/<name>.qcow2` instead of importing it into `ip-vmhost`, e.g. for a Proxmox template (see [docs/test-runners.md](../../docs/test-runners.md#templates)). Works without the VM host setup |
 
 A build takes 30 to 90 minutes and needs about 70 GB in `/var/lib/ip-vmhost/build` (`WORK=` changes that).
 Packer shows a VNC port on `127.0.0.1`; to watch, tunnel it: `ssh -L 5900:127.0.0.1:59xx host`.

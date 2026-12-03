@@ -7,6 +7,7 @@
   let runnerCache = [];
   let returnTo = "new-job";
   let testTimer = null;
+  const liveOpen = new Set(); // tests whose live view is open
 
   const json = (method, body) => ({ method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
 
@@ -247,13 +248,15 @@
   function keyPanel(runner, type) {
     const panel = el("div", { class: "key-panel" });
     panel.appendChild(el("h3", {}, "Connect the machine"));
-    if (runner.public_key) {
-      const setup = (type && type.setup_info) || { intro: "Run the setup script once on the target.", label: "Setup script", ext: "txt" };
+    const setup = (type && type.setup_info) || { intro: "Run the setup script once on the target.", label: "Setup script", ext: "txt" };
+    if (runner.public_key || (type && type.has_setup_script)) {
       panel.appendChild(el("p", { class: "small" },
         "1. " + esc(setup.intro).replace("{user}", `<code>${esc(runner.config.username || "")}</code>`)));
-      const pk = el("div", { class: "item" });
-      pk.innerHTML = `<div class="k"><span>Public key · ${esc(runner.key_fingerprint || "")}</span></div><div class="v">${esc(runner.public_key)}</div>`;
-      pk.querySelector(".k").appendChild(copyButton(runner.public_key));
+      const pk = el("div", { class: "item", hidden: !runner.public_key });
+      if (runner.public_key) {
+        pk.innerHTML = `<div class="k"><span>Public key · ${esc(runner.key_fingerprint || "")}</span></div><div class="v">${esc(runner.public_key)}</div>`;
+        pk.querySelector(".k").appendChild(copyButton(runner.public_key));
+      }
       const scriptBox = el("div", { class: "item", hidden: true });
       const actions = el("div", { class: "row wrap" });
       actions.appendChild(el("button", {
@@ -275,14 +278,14 @@
         panel.appendChild(el("p", { class: "small muted" }, "For the reset, add the same public key to the hypervisor user's <code>authorized_keys</code>."));
       }
     }
-    panel.appendChild(el("p", { class: "small" }, "2. Check the connection. On first contact the machine's host key is saved; later connections must present the same key."));
+    panel.appendChild(el("p", { class: "small" }, "2. " + esc((type && type.trust_text) || "Check the connection. On first contact the machine's host key is saved; later connections must present the same key.")));
     const hostKeys = Object.entries(runner.host_keys || {});
     if (hostKeys.length) {
-      const hk = el("div", { class: "small muted" }, "Trusted host keys: " + hostKeys.map(([h, fp]) => `<code>${esc(h)}</code> ${esc(fp)}`).join(" · "));
+      const hk = el("div", { class: "small muted" }, "Trusted keys: " + hostKeys.map(([h, fp]) => `<code>${esc(h)}</code> ${esc(fp)}`).join(" · "));
       hk.appendChild(el("button", {
         type: "button", class: "link",
         onclick: async () => {
-          if (!confirm("Forget the saved host keys? Do this only after reinstalling the machine.")) return;
+          if (!confirm("Forget the saved host keys and certificates? Do this only after reinstalling the machine or renewing its certificate.")) return;
           const updated = await api(`/api/runners/${runner.id}/forget-host-keys`, json("POST"));
           runnerCache = runnerCache.map((x) => (x.id === updated.id ? updated : x));
           renderEditor(updated);
@@ -317,7 +320,8 @@
     const box = $("tests");
     let data, picks;
     try {
-      [data, picks] = await Promise.all([api(`/api/jobs/${jobId}/tests`), api("/api/test-runners")]);
+      const watching = [...liveOpen].join(",");
+      [data, picks] = await Promise.all([api(`/api/jobs/${jobId}/tests${watching ? `?watch=${encodeURIComponent(watching)}` : ""}`), api("/api/test-runners")]);
     } catch { box.hidden = true; return; }
     if (!data.testable && !data.tests.length) { box.hidden = true; return; }
     box.hidden = false;
@@ -366,6 +370,51 @@
     }
   };
 
+  // While the AI packages: the live view of the test it is running right now
+  let workingLast = 0;
+  let workingShown = "";
+  window.renderWorkingLive = async function renderWorkingLive(jobId) {
+    const box = $("working-live");
+    if (!box || Date.now() - workingLast < 2500) return;
+    workingLast = Date.now();
+    let data;
+    try {
+      const watching = [...liveOpen].join(",");
+      data = await api(`/api/jobs/${jobId}/tests${watching ? `?watch=${encodeURIComponent(watching)}` : ""}`);
+    } catch { return; }
+    const t = (data.tests || []).find((x) => x.status === "running");
+    const key = t ? `${t.id}:${t.screen_time || ""}` : "";
+    if (key === workingShown) return;
+    workingShown = key;
+    box.innerHTML = "";
+    box.hidden = !t;
+    if (t) box.appendChild(liveView(jobId, t, `Show the screen of test ${t.number} on ${t.runner_name}`));
+  };
+
+  // Live view: the runner takes a screenshot about every 10 s while the view is open
+  function liveView(jobId, t, title = "Show the screen") {
+    const det = el("details", { class: "live" }, `<summary>${esc(title)}</summary>`);
+    det.open = liveOpen.has(t.id);
+    const body = el("div", { class: "live-body" });
+    det.appendChild(body);
+    const fill = () => {
+      body.innerHTML = "";
+      if (t.screen_time) {
+        const img = el("img", { alt: "Screen of the test machine", src: `/api/jobs/${jobId}/tests/${t.id}/screen?t=${t.screen_time}` });
+        const age = Math.max(0, Math.round(Date.now() / 1000 - t.screen_time));
+        body.append(img, el("p", { class: "small muted" }, `Taken ${age} s ago. Updates about every 10 seconds.`));
+      } else {
+        // the first request tells the runner that someone is watching
+        fetch(`/api/jobs/${jobId}/tests/${t.id}/screen`, { credentials: "same-origin" }).catch(() => {});
+        body.appendChild(el("p", { class: "small muted" }, "Waiting for the first picture. Windows machines and Proxmox VMs show the desktop of the logged-on user, the VM host shows the VM console."));
+      }
+    };
+    det.addEventListener("toggle", () => {
+      if (det.open) { liveOpen.add(t.id); fill(); } else { liveOpen.delete(t.id); body.innerHTML = ""; }
+    });
+    return det;
+  }
+
   function testCard(jobId, t) {
     const [label, cls] = STATUS[t.status] || [t.status, ""];
     const card = el("div", { class: "test-card" });
@@ -376,6 +425,7 @@
       const ol = el("ol", { class: "events" });
       t.events.slice(-8).forEach((ev) => ol.appendChild(el("li", {}, `<span class="t">${fmtTime(Math.round(ev.t))}</span><span class="msg">${esc(ev.msg)}</span>`)));
       card.appendChild(ol);
+      card.appendChild(liveView(jobId, t));
       return card;
     }
     if (t.report) card.appendChild(el("article", { class: "markdown" }, renderMarkdown(t.report.split("\n").slice(1).join("\n"))));

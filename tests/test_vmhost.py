@@ -231,6 +231,9 @@ def _job(tmp_path: Path):
 
 def test_full_run_through_manager_and_forced_command(host, monkeypatch):
     monkeypatch.setattr("app.runners.vmhost.POLL_SECONDS", 0.05)
+    host["env"]["FAKE_QEMU_RUNNING_POLLS"] = "10"  # the install runs ~0.5 s, time for a live screenshot
+    live_pngs: list[bytes] = []
+    monkeypatch.setattr("app.runners.base.Live.put", lambda self, png: live_pngs.append(png))
     tmp = host["tmp"]
 
     async def scenario():
@@ -248,6 +251,7 @@ def test_full_run_through_manager_and_forced_command(host, monkeypatch):
         manager = TestManager(store)
         job = _job(tmp)
         run = manager.start(job, r["id"], image="win11-bare")
+        run.watched_until = time.time() + 60  # live view open
         t0 = time.monotonic()
         while manager._tasks:
             await asyncio.sleep(0.05)
@@ -273,6 +277,8 @@ def test_full_run_through_manager_and_forced_command(host, monkeypatch):
     assert "screenshots/screenshot-01.png" in logs
     assert not any((host["data"] / "runs").iterdir())  # cleaned up on the host
     assert all(c.startswith("ip-vmhost ") for c in fake.commands)
+    assert any(c.startswith("ip-vmhost screen ") for c in fake.commands)  # live view: QMP screendump on demand
+    assert live_pngs and live_pngs[0].startswith(b"\x89PNG")
 
 
 @pytest.mark.skipif(not shutil.which("pwsh"), reason="pwsh not installed")

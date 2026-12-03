@@ -224,6 +224,10 @@ the zip. Runners are plugins. Built in:
 - **Linux VM host**: a Debian/Ubuntu machine with QEMU/KVM. Every test runs in a fresh Windows VM that is thrown
   away afterwards, several tests can run in parallel, and users can pick the image (e.g. `win11-bare` or
   `win11-runtimes`). Images are built with the Packer template in [vmhost/packer](vmhost/packer).
+- **Proxmox VE**: every test runs in a fresh clone of a Windows template on your Proxmox, only over the API with a
+  token that can just clone the templates and manage the test VMs in one pool.
+
+While a test runs, **Show the screen** gives a live view of the test machine.
 
 With **Test while packaging** on the upload form, the AI tests the package itself before it finishes: it reads
 the result, fixes what failed and tests again (max. `AGENT_MAX_TESTS` runs). It also starts the app briefly to
@@ -234,8 +238,8 @@ See [docs/test-runners.md](docs/test-runners.md).
 
 ## Roadmap
 
-- **Extras for the test runners**: Windows Sandbox, a pull-based agent for hosts behind NAT, a live console,
-  Hyper-V / Proxmox runners. See the [concept and roadmap](docs/vm-test-worker.md).
+- **Extras for the test runners**: Windows Sandbox, a pull-based agent for hosts behind NAT, a Hyper-V runner,
+  an end-to-end check in a real Intune tenant. See the [concept and roadmap](docs/vm-test-worker.md).
 
 ## License
 

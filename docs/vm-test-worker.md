@@ -163,7 +163,8 @@ Faster starts (later): save a booted VM's memory state once and restore it per r
 | 2. Linux VM host | Runner type for Debian/Ubuntu + QEMU/KVM: setup script, `ip-vmhost` helper (forced SSH command), Packer images (`win11-bare`, `win11-runtimes`), qcow2 overlays, package CD, guest agent, isolated network, screenshots, parallel slots, image choice per test | **done** |
 | 3. Agent loop | `test_package` tool, "test while packaging" option (runner and image per job), max. test runs per job (`AGENT_MAX_TESTS`), bare vs runtimes comparison to confirm dependencies, app smoke test with loader errors, verification of the delivered package in README and UI | **done** |
 | 4a. User context and restarts | Install behavior *User* as the logged-on standard user (scheduled task with the user's token, detection as the user, per-user ARP), restarts by return code and restart behavior with a resumable harness, installer-initiated restarts detected, standard autologon user in the Packer images, periodic screenshots | **done** |
-| 4b. Extras | Windows Sandbox mode (needs a spike), pull-based agent for hosts behind NAT, live console, Hyper-V / Proxmox runner types, end-to-end check in a real Intune test tenant | next |
+| 4b. Proxmox and live view | Runner type *Proxmox VE* (API token, linked clones of templates in a pool, package ISO, guest agent, pinned API certificate, setup script with minimal roles), live view of the test screen for all runners (also while the AI tests), Packer `--output` for Proxmox templates | **done** (not yet on a real cluster) |
+| 4c. More extras | Windows Sandbox mode (needs a spike), pull-based agent for hosts behind NAT, Hyper-V runner type, end-to-end check in a real Intune test tenant | next |
 
 ## Open questions
 

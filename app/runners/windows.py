@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from . import reset, ssh
-from .base import CheckResult, Emit, Field, RunnerContext, RunnerError, RunnerPlugin
+from .base import CheckResult, Emit, Field, Live, RunnerContext, RunnerError, RunnerPlugin
 
 HARNESS = Path(__file__).parent / "harness" / "Invoke-PackageTest.ps1"
 BASE_DIR = r"C:\ProgramData\IntunePackagerRunner"
@@ -175,9 +175,23 @@ class WindowsMachineRunner(RunnerPlugin):
         return CheckResult(info.get("is_admin", False), f"{version} · build {info.get('build')} · {info.get('architecture')}",
                            capabilities=info, warnings=warnings)
 
+    @staticmethod
+    async def _live_screenshot(conn, command: str, out_dir: Path, live: Live) -> None:
+        """Desktop of the logged-on user (needs one: autologon), for the live view."""
+        live.tried()
+        try:
+            code, out, _err = await ssh.run(conn, command, timeout=60)
+            info = ssh.last_json(out) if code == 0 else {}
+            target = out_dir / "live.png"
+            if info.get("ok") and await ssh.get(conn, str(info["file"]), target):
+                live.put(target.read_bytes())
+                target.unlink(missing_ok=True)
+        except RunnerError:
+            pass  # the live view is best effort
+
     # ----------------------------------------------------------------- test
     async def run_test(self, ctx: RunnerContext, run_id: str, spec: dict, package_zip: Path, out_dir: Path,
-                       emit: Emit) -> dict:
+                       emit: Emit, live: Live | None = None) -> dict:
         did_reset = await reset.reset(ctx, emit)
         emit("Connecting to the test machine")
         conn = await self._connect(ctx, wait=600 if did_reset else 0)
@@ -226,6 +240,8 @@ class WindowsMachineRunner(RunnerPlugin):
                 state = status.get("state") or "unknown"
                 if state in ("done", "failed", "aborted"):
                     break
+                if live and live.wanted() and state == "running":
+                    await self._live_screenshot(conn, harness_cmd("screenshot"), out_dir, live)
             else:
                 await ssh.run(conn, harness_cmd("abort"), timeout=60)
                 raise RunnerError(f"the test did not finish within {limit // 60} minutes and was aborted")
