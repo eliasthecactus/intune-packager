@@ -13,6 +13,9 @@ HARNESS = Path(__file__).parent / "harness" / "Invoke-PackageTest.ps1"
 BASE_DIR = r"C:\ProgramData\IntunePackagerRunner"
 POLL_SECONDS = 5
 
+RESTART_MINUTES = 15  # how long a restart during a test may take until SSH answers again
+MAX_RESTARTS = 3      # the harness restarts Windows at most this often per test
+
 INFO_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
 $os = Get-CimInstance Win32_OperatingSystem
@@ -24,6 +27,7 @@ $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
 $arch = $env:PROCESSOR_ARCHITEW6432; if (-not $arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
 $enrolled = @(Get-ChildItem 'HKLM:\SOFTWARE\Microsoft\Enrollments' -ErrorAction SilentlyContinue |
   Where-Object { (Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue).ProviderID -eq 'MS DM Server' }).Count -gt 0
+$console = $cs.UserName
 $reboot = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or
   (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
 [pscustomobject]@{
@@ -31,6 +35,7 @@ $reboot = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component 
   architecture = $arch; computer = $env:COMPUTERNAME; user = $id.Name; is_admin = $admin
   free_disk_gb = [math]::Round($disk.FreeSpace / 1GB, 1); memory_gb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
   powershell = $PSVersionTable.PSVersion.ToString(); mdm_enrolled = $enrolled; reboot_pending = $reboot
+  logged_on_user = $console
 } | ConvertTo-Json -Compress
 """
 
@@ -104,6 +109,8 @@ class WindowsMachineRunner(RunnerPlugin):
         "Internet access, some installers download components",
         "Not enrolled in Intune and no real data on it: installers run as SYSTEM",
         "Recommended: a VM with a clean snapshot and a reset (Proxmox, Hyper-V, VMware)",
+        "For apps with install behavior User: a logged-on standard user (autologon), the test installs as that user",
+        "The machine may be restarted during a test when a package asks for it",
         "RDP is not needed. Use it only if you want to watch.",
     ]
     fields = [
@@ -159,6 +166,9 @@ class WindowsMachineRunner(RunnerPlugin):
             warnings.append("A reboot is pending on the machine.")
         if (info.get("free_disk_gb") or 0) < 10:
             warnings.append(f"Only {info.get('free_disk_gb')} GB free on C:.")
+        if not info.get("logged_on_user"):
+            warnings.append("No user is logged on: apps with install behavior User cannot be tested (set up autologon of a "
+                            "standard user to test them).")
         if ctx.value("reset_mode", "none") == "none":
             warnings.append("No reset configured: leftovers of earlier tests can hide problems.")
         version = " ".join(str(x) for x in (info.get("os"), info.get("display_version")) if x)
@@ -195,7 +205,7 @@ class WindowsMachineRunner(RunnerPlugin):
             if not started.get("started"):
                 raise RunnerError(f"could not start the test: {(err or out).strip()[-400:]}")
 
-            limit = 60 * (int(spec.get("max_install_minutes") or 60) * 2 + 15)
+            limit = 60 * (int(spec.get("max_install_minutes") or 60) * 2 + 15 + RESTART_MINUTES * MAX_RESTARTS)
             deadline = time.monotonic() + limit
             offset, state = 0, "running"
             while time.monotonic() < deadline:
@@ -204,8 +214,11 @@ class WindowsMachineRunner(RunnerPlugin):
                     code, out, err = await ssh.run(conn, harness_cmd("status", f"-Offset {offset}"), timeout=60)
                     status = ssh.last_json(out)
                 except RunnerError:
-                    conn.close()  # connection dropped: reconnect once and continue polling
-                    conn = await self._connect(ctx, wait=120)
+                    # connection dropped, usually because Windows restarts during the test: wait for SSH again
+                    conn.close()
+                    emit("Connection lost, waiting for the machine (it may be restarting)")
+                    conn = await self._connect(ctx, wait=60 * RESTART_MINUTES)
+                    emit("Connected again")
                     continue
                 for line in status.get("progress") or []:
                     emit(str(line)[:300])

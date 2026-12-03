@@ -54,6 +54,7 @@ class VmHostRunner(RunnerPlugin):
         "SSH reachable from the packager; the setup script restricts the key to the ip-vmhost helper",
         "A Windows image with the QEMU guest agent: build it with vmhost/packer (Windows ISO needed)",
         "Internet access for the VMs (they are isolated from your LAN and the host)",
+        "User-context tests install as the image's autologon user (the Packer images have a standard user for that)",
     ]
     fields = [
         Field("host", "Host", placeholder="kvm01.lab.local", required=True, group="Connection"),

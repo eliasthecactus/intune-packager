@@ -47,7 +47,7 @@ import time
 import zlib
 from pathlib import Path
 
-VERSION = "1"
+VERSION = "2"
 CONFIG_FILE = os.environ.get("IP_VMHOST_CONFIG", "/etc/ip-vmhost.json")
 DEFAULTS = {
     "data_dir": "/var/lib/ip-vmhost",
@@ -762,6 +762,11 @@ def ppm_to_png(ppm: bytes) -> bytes:
 
 
 # --------------------------------------------------------------------- worker
+RESTART_MINUTES = 10    # extra time per Windows restart during a test
+MAX_RESTARTS = 3        # the harness restarts Windows at most this often per test
+SCREENSHOT_MINUTES = 5  # screenshot interval while a test runs
+MAX_SCREENSHOTS = 12
+
 BOOTSTRAP = r"""
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
 $run = '@RUN@'
@@ -1004,12 +1009,19 @@ def worker(run: str, image_name: str) -> int:
         if not started.get("started"):
             raise Fail("could not start the test in the VM: " + (serr or sout).strip()[-500:])
 
-        limit = 60 * (int(spec.get("max_install_minutes") or 60) * 2 + 15)
+        # the harness may restart Windows up to MAX_RESTARTS times; QEMU keeps running through a guest restart
+        limit = 60 * (int(spec.get("max_install_minutes") or 60) * 2 + 15 + RESTART_MINUTES * MAX_RESTARTS)
         deadline = time.monotonic() + limit
         offset, hstate = 0, "running"
+        silent_since: float | None = None
+        next_shot = time.monotonic() + SCREENSHOT_MINUTES * 60
         while True:
             time.sleep(float(CFG["poll_seconds"]))
             vm.ensure_running()
+            if time.monotonic() > next_shot and vm.shots < MAX_SCREENSHOTS:
+                # user-context installs show their windows on the console, so a hanging dialog becomes visible
+                vm.screenshot("during the test")
+                next_shot = time.monotonic() + SCREENSHOT_MINUTES * 60
             if time.monotonic() > deadline:
                 vm.screenshot("test timed out")
                 try:
@@ -1021,8 +1033,13 @@ def worker(run: str, image_name: str) -> int:
                 code, sout, serr = vm.agent.exec(GUEST_PS, harness_args("status", "-Offset", str(offset)), 120)
                 status = last_json(sout)
             except (OSError, ProtocolError) as exc:
-                step(run, f"(guest agent: {exc}, retrying)")
+                if silent_since is None:  # say it once, not every poll (Windows restarts during some tests)
+                    silent_since = time.monotonic()
+                    step(run, f"Windows does not answer ({exc}), probably restarting; waiting")
                 continue
+            if silent_since is not None:
+                step(run, f"Windows answers again after {int(time.monotonic() - silent_since)} s")
+                silent_since = None
             for line in status.get("progress") or []:
                 step(run, str(line))
             offset = int(status.get("next") or offset)

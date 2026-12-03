@@ -131,6 +131,21 @@ def test_run_without_guest_agent_fails_with_screenshot(host, monkeypatch):
     assert not (host["data"] / "runs" / "noboot01").exists()
 
 
+def test_windows_restart_during_the_test(host, monkeypatch):
+    """The guest agent goes away while Windows restarts; the worker waits quietly and gets the result after."""
+    monkeypatch.setenv("FAKE_QEMU_MODE", "reboot")
+    host["env"]["FAKE_QEMU_MODE"] = "reboot"
+    assert _upload_all(host, "reboot01")["started"]
+    st = _wait(host, "reboot01")
+    assert st["state"] == "done", st
+    progress = j(host["run"]("status", "reboot01", "0"))["progress"]
+    text = "\n".join(progress)
+    assert "Restarting Windows" in text
+    assert sum("does not answer" in line for line in progress) == 1
+    assert any(line.startswith("Windows answers again") for line in progress)
+    assert "result.json" in st["files"]
+
+
 def test_start_refuses_when_slots_are_full(host):
     busy = host["data"] / "runs" / "other001"
     busy.mkdir(parents=True)
@@ -246,7 +261,7 @@ def test_full_run_through_manager_and_forced_command(host, monkeypatch):
     assert run.status == "passed", (run.error, run.events)
     msgs = [e["msg"] for e in run.events]
     assert any(m.startswith("Windows is up after") and "Windows 11 Enterprise Evaluation" in m for m in msgs)
-    assert "Installing as SYSTEM" in msgs and "Test passed" in msgs
+    assert any(m.startswith("Running the install as SYSTEM") for m in msgs) and "Test passed" in msgs
     assert run.result["vm_image"] == "win11-bare" and run.result["screenshots"] == ["screenshot-01.png"]
     assert "win11-bare" in run.report
     qemu = json.loads((tmp / "qemu.json").read_text())

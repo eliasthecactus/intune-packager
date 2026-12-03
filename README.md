@@ -215,8 +215,9 @@ Jobs are kept in memory, so a restart forgets running and finished jobs.
 ## Test on a real Windows
 
 Add a **test runner** under *Settings* and every finished package gets a *Run test* button. The runner installs
-the package on a Windows machine the way Intune does (SYSTEM, session 0, 32-bit context), checks the detection
-rules, uninstalls it, checks again and shows a report with exit codes, changes and logs. The report is added to
+the package on a Windows machine the way Intune does (32-bit context, as SYSTEM in session 0, or as the logged-on
+standard user for install behavior *User*), restarts Windows when the return code asks for it, checks the
+detection rules, uninstalls it, checks again and shows a report with exit codes, changes and logs. The report is added to
 the zip. Runners are plugins. Built in:
 
 - **Windows machine**: a PC or VM you provide, over SSH, optionally reset to a snapshot before each test.
@@ -233,8 +234,8 @@ See [docs/test-runners.md](docs/test-runners.md).
 
 ## Roadmap
 
-- **Extras for the test runners**: user-context installs, reboots, Windows Sandbox, a pull-based agent for hosts
-  behind NAT, Hyper-V / Proxmox runners. See the [concept and roadmap](docs/vm-test-worker.md).
+- **Extras for the test runners**: Windows Sandbox, a pull-based agent for hosts behind NAT, a live console,
+  Hyper-V / Proxmox runners. See the [concept and roadmap](docs/vm-test-worker.md).
 
 ## License
 

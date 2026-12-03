@@ -272,16 +272,20 @@ FINISH_PARAMS = {
 
 TEST_TOOL = {
     "name": "test_package",
-    "description": "Install the current source/ on a real, clean Windows exactly like Intune (SYSTEM, 32-bit IME context), "
-                   "check the detection rules before the install, after the install and after the uninstall, start the main "
-                   "executable, and return exit codes, hanging processes, Programs and Features changes and log excerpts. "
-                   "Takes several minutes. Pass the same values you would pass to finish.",
+    "description": "Install the current source/ on a real, clean Windows exactly like Intune (32-bit IME context, as SYSTEM "
+                   "or, with install_behavior user, as the logged-on standard user), check the detection rules before the "
+                   "install, after the install and after the uninstall, restart Windows when the return code or the restart "
+                   "behavior asks for it and check again, start the main executable, and return exit codes, hanging "
+                   "processes, Programs and Features changes and log excerpts. Takes several minutes. Pass the same values "
+                   "you would pass to finish.",
     "parameters": {
         "type": "object",
         "properties": {
             "setup_file": {"type": "string"},
             "install_command": {"type": "string"},
             "uninstall_command": {"type": "string"},
+            "install_behavior": FINISH_PARAMS["properties"]["install_behavior"],
+            "device_restart_behavior": FINISH_PARAMS["properties"]["device_restart_behavior"],
             "max_install_minutes": {"type": "integer"},
             "return_codes": FINISH_PARAMS["properties"]["return_codes"],
             "detection_rules": {"type": "array", "items": DETECTION_RULE},
@@ -307,10 +311,15 @@ total for this job; a test takes several minutes.
 prerequisite, or the app start reports a loader error / missing DLL / missing .NET), test the same package on \
 the image with runtimes. A pass there confirms the dependency: list it in `dependencies` with the two tests as \
 evidence in `reason`. Do not bundle it to make the test pass (unless the user asked for bundling).
-- A test can only tell what the clean image shows: no domain, no user logged on during the install, no other \
-software. Don't "fix" things that only fail because of that; mention them in `unknowns`.
+- Install behavior "user" is tested as the logged-on standard user (no admin rights), with detection checked as \
+that user, like the IME does. Install behavior "system" runs as SYSTEM in session 0.
+- Restarts: when the return code means softReboot/hardReboot (or the restart behavior is "force"), the test \
+restarts Windows and checks detection again; an installer that restarts Windows by itself is reported. If the \
+app needs a restart to be detected, keep 3010 as softReboot and say so in `notes`.
+- A test can only tell what the clean image shows: no domain, no other software. Don't "fix" things that only \
+fail because of that; mention them in `unknowns`.
 - In finish, state the outcome of the last test in `notes`. If the last test still fails and you cannot fix it, \
-say so in `warnings`. Install behavior "user" cannot be tested yet.
+say so in `warnings`.
 """
 
 TOOLS: list[dict] = [
@@ -557,8 +566,7 @@ class PackagingAgent:
             problems.append("app.name is missing")
         problems += self.validate_package(r)
         problems += self.validate_dependencies(r)
-        if self.tester is not None and not self.test_runs and self.tester.max_runs > 0 \
-                and (r.get("install_behavior") or "system") != "user":
+        if self.tester is not None and not self.test_runs and self.tester.max_runs > 0:
             problems.append("You have not tested the package yet. Call test_package with these values first, fix what it "
                             "finds, then call finish.")
         return problems
@@ -643,7 +651,7 @@ class PackagingAgent:
             raise ToolError(f"all {self.tester.max_runs} test runs of this job are used. Call finish and describe the "
                             "last test result in notes/warnings.")
         draft = dict(a)
-        draft["install_behavior"] = "system"
+        draft["install_behavior"] = draft.get("install_behavior") or "system"
         problems = self.validate_package(draft)
         if problems:
             raise ToolError("the package is not ready to test:\n- " + "\n- ".join(problems))

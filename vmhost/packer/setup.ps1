@@ -6,7 +6,7 @@
 #>
 param(
     [ValidateSet('bare', 'runtimes')][string]$Variant = 'bare',
-    [string]$TesterPassword = ''
+    [string]$TesterPassword = ''  # kept for the template; tester's password is set by autounattend.xml
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -61,13 +61,21 @@ try {
     New-Item -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker' -Force | Out-Null
     Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\BitLocker' -Name PreventDeviceEncryption -Value 1 -Type DWord
 
-    # 5. Permanent autologon of "tester", so later user-context tests find a logged-on user
+    # 5. A standard user "user" with permanent autologon: user-context tests install as this user, like on a
+    #    managed device where users are not administrators. "tester" stays the admin account for manual work.
+    $chars = [char[]]'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+    $userPassword = -join (1..20 | ForEach-Object { $chars | Get-Random })
+    $secure = ConvertTo-SecureString $userPassword -AsPlainText -Force
+    New-LocalUser -Name 'user' -Password $secure -FullName 'Test user' -PasswordNeverExpires -AccountNeverExpires | Out-Null
+    Add-LocalGroupMember -SID 'S-1-5-32-545' -Member 'user'
     $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
     Set-ItemProperty -Path $wl -Name AutoAdminLogon -Value '1'
-    Set-ItemProperty -Path $wl -Name DefaultUserName -Value 'tester'
+    Set-ItemProperty -Path $wl -Name DefaultUserName -Value 'user'
     Set-ItemProperty -Path $wl -Name DefaultDomainName -Value $env:COMPUTERNAME
-    if ($TesterPassword) { Set-ItemProperty -Path $wl -Name DefaultPassword -Value $TesterPassword }
+    Set-ItemProperty -Path $wl -Name DefaultPassword -Value $userPassword
     Remove-ItemProperty -Path $wl -Name AutoLogonCount -ErrorAction SilentlyContinue
+    # first logon of a new user shows the "Hi" animation; skip it so the desktop is ready sooner
+    Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name EnableFirstLogonAnimation -Value 0 -Type DWord
 
     # 6. Variant "runtimes": what many apps expect. A test that only passes here names a missing dependency.
     if ($Variant -eq 'runtimes') {

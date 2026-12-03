@@ -76,6 +76,7 @@ def build_spec(result: dict) -> dict:
         "install_command": result.get("install_command"),
         "uninstall_command": result.get("uninstall_command"),
         "install_behavior": result.get("install_behavior") or "system",
+        "device_restart_behavior": result.get("device_restart_behavior") or "basedOnReturnCode",
         "max_install_minutes": int(result.get("max_install_minutes") or 60),
         "return_codes": result.get("return_codes") or DEFAULT_CODES,
         "detection_rules": result.get("detection_rules") or [],
@@ -85,8 +86,8 @@ def build_spec(result: dict) -> dict:
     return spec
 
 
-FINGERPRINT_KEYS = ("setup_file", "install_command", "uninstall_command", "install_behavior", "max_install_minutes",
-                    "return_codes", "detection_rules")
+FINGERPRINT_KEYS = ("setup_file", "install_command", "uninstall_command", "install_behavior", "device_restart_behavior",
+                    "max_install_minutes", "return_codes", "detection_rules")
 
 
 def fingerprint(source: Path, spec: dict) -> str:
@@ -148,7 +149,7 @@ def agent_summary(run: TestRun, logs_zip: Path | None = None) -> str:
     r = dict(run.result or {})
     for key in ("logs", "started", "finished", "harness_version", "screenshots"):
         r.pop(key, None)
-    for key in ("detection_before", "detection_after_uninstall"):
+    for key in ("detection_before", "detection_after_uninstall", "detection_after_uninstall_restart"):
         if isinstance(r.get(key), dict) and not r[key].get("detected"):
             r[key] = {"detected": False}
     verdict = "PASSED" if run.status == "passed" else "FAILED"
@@ -168,8 +169,6 @@ def check_testable(job) -> str | None:
     if not job.ui.get("feasible"):
         return "There is no package to test."
     r = job.ui.get("result") or {}
-    if (r.get("install_behavior") or "system") == "user":
-        return "Apps with install behavior 'User' cannot be tested yet (only SYSTEM installs)."
     if not r.get("install_command") or not r.get("detection_rules"):
         return "The result has no install command or no detection rules."
     source = job.dir / "source"
@@ -193,7 +192,9 @@ def render_report(run: TestRun) -> str:
     if run.status == "error":
         return "\n".join(lines + [f"**Test could not run:** {run.error}", ""])
     verdict = "Passed" if r.get("passed") else "Problems found"
-    lines += [f"**{verdict}** · {r.get('os', '')} · {r.get('computer', '')}", ""]
+    user = r.get("context") == "user"
+    who = f"as {(r.get('user') or {}).get('name') or 'the logged-on user'}" if user else "as SYSTEM"
+    lines += [f"**{verdict}** · {r.get('os', '')} · {r.get('computer', '')} · ran {who}", ""]
     if r.get("error"):
         lines += [f"**Harness error:** {r['error']}", ""]
     if r.get("issues"):
@@ -204,6 +205,9 @@ def render_report(run: TestRun) -> str:
     def cmd_rows(label: str, c: dict | None) -> list[str]:
         if not c:
             return [f"| {label} | not run | | |"]
+        if c.get("restarted_by_installer"):
+            return [f"| {label} | ⚠️ restarted Windows before returning an exit code | | "
+                    f"`{str(c.get('command', '')).replace('|', '\\|')}` |"]
         code = "timeout" if c.get("timed_out") else c.get("exit_code")
         return [f"| {label} | {_mark(c.get('interpreted') in ('success', 'softReboot', 'hardReboot'))} {code} "
                 f"({c.get('interpreted')}) | {c.get('duration_s')} s | `{str(c.get('command', '')).replace('|', '\\|')}` |"]
@@ -214,12 +218,19 @@ def render_report(run: TestRun) -> str:
         detail = "; ".join(f"{x.get('index')}: {x.get('detail')}" for x in d.get("rules") or []).replace("|", "\\|")
         return f"| {label} | {_mark(bool(d.get('detected')) == expected)} {'detected' if d.get('detected') else 'not detected'} | | {detail} |"
 
-    lines += ["## Steps", "", "| Step | Result | Time | Details |", "|---|---|---|---|",
-              det_row("Detection before install", r.get("detection_before"), False),
-              *cmd_rows("Install", r.get("install")),
-              det_row("Detection after install", r.get("detection_after_install"), True),
-              *cmd_rows("Uninstall", r.get("uninstall")),
-              det_row("Detection after uninstall", r.get("detection_after_uninstall"), False), ""]
+    rows = [det_row("Detection before install", r.get("detection_before"), False), *cmd_rows("Install", r.get("install"))]
+    if r.get("detection_after_install") or not r.get("detection_after_install_restart"):
+        rows.append(det_row("Detection after install", r.get("detection_after_install"), True))
+    if r.get("detection_after_install_restart"):
+        rows.append(det_row("Detection after the restart", r.get("detection_after_install_restart"), True))
+    rows += cmd_rows("Uninstall", r.get("uninstall"))
+    if r.get("detection_after_uninstall") or not r.get("detection_after_uninstall_restart"):
+        rows.append(det_row("Detection after uninstall", r.get("detection_after_uninstall"), False))
+    if r.get("detection_after_uninstall_restart"):
+        rows.append(det_row("Detection after the restart", r.get("detection_after_uninstall_restart"), False))
+    lines += ["## Steps", "", "| Step | Result | Time | Details |", "|---|---|---|---|", *rows, ""]
+    if r.get("restarts"):
+        lines += ["## Restarts", ""] + [f"- Windows restarted {x}" for x in r["restarts"]] + [""]
     for key, label in (("install", "Install"), ("uninstall", "Uninstall")):
         c = r.get(key) or {}
         if c.get("waiting_processes"):
@@ -235,11 +246,15 @@ def render_report(run: TestRun) -> str:
     if r.get("logs"):
         lines += ["## Logs", "", "In `logs.zip`: " + ", ".join(f"`{n}`" for n in r["logs"]), ""]
     if r.get("screenshots"):
-        lines += [f"Screenshots of the VM screen are in `logs.zip` under `screenshots/`: {', '.join(r['screenshots'])}. "
-                  "Installers running as SYSTEM show their windows on a hidden desktop, so dialogs of a hanging "
-                  "install are usually not visible there.", ""]
-    lines += ["> Tested by emulating the Intune Management Extension: SYSTEM account, session 0, commands started from "
-              "32-bit cmd.exe in the package folder. A real Intune deployment can still differ (policies, user context, reboots).", ""]
+        lines += [f"Screenshots of the VM screen are in `logs.zip` under `screenshots/`: {', '.join(r['screenshots'])}. " + (
+            "The install ran in the user's session, so its windows and dialogs are visible there." if user else
+            "Installers running as SYSTEM show their windows on a hidden desktop, so dialogs of a hanging install are "
+            "usually not visible there."), ""]
+    how = ("the logged-on user without elevation, in the user's session, detection checked as that user" if user
+           else "SYSTEM account, session 0")
+    lines += [f"> Tested by emulating the Intune Management Extension: {how}, commands started from 32-bit cmd.exe in the "
+              "package folder, Windows restarted when the return code or the restart behavior asks for it. A real Intune "
+              "deployment can still differ (policies, Autopilot/ESP, domain, other apps).", ""]
     return "\n".join(lines)
 
 
@@ -398,8 +413,11 @@ def _run_ref(t: TestRun) -> dict:
     return {"number": t.number, "status": t.status, "runner": t.runner_name, "image": t.image}
 
 
-PROGRESS_PREFIXES = ("Creating a fresh VM", "Windows is up", "Installing", "Install finished", "Starting the app", "App start",
-                     "Uninstalling", "Uninstall finished", "Error", "VM host busy", "Waiting for the runner")
+PROGRESS_PREFIXES = ("Creating a fresh VM", "Windows is up", "Running the install", "The install finished", "Starting the app",
+                     "App start", "Running the uninstall", "The uninstall finished", "Restarting Windows", "Windows has restarted",
+                     "Windows does not answer", "Windows answers again", "Connection lost", "Connected again",
+                     "Looking for the logged-on user", "Error", "VM host busy", "Waiting for the runner",
+                     "Installing", "Install finished", "Uninstalling", "Uninstall finished")  # (last four: harness v2)
 
 
 class AgentTester:

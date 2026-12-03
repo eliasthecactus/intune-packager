@@ -143,8 +143,9 @@
         <h1>Test runners</h1>
         <button id="settings-close" class="link">Back</button>
       </div>
-      <p class="muted">A runner installs a finished package on a real Windows the way Intune does (as SYSTEM, from a
-        32-bit process), checks the detection rules, uninstalls it and reports back.</p>
+      <p class="muted">A runner installs a finished package on a real Windows the way Intune does (as SYSTEM or as the
+        logged-on user, from a 32-bit process, with restarts when the package asks for one), checks the detection rules,
+        uninstalls it and reports back.</p>
       <form id="admin-login" class="stack narrow-form" hidden>
         <label for="admin-key" class="label">Admin key</label>
         <input id="admin-key" type="password" autocomplete="current-password" placeholder="Admin key" required>

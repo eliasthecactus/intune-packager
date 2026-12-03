@@ -1,8 +1,8 @@
 # Concept: VM test worker
 
-> Status: **phases 1 to 3 implemented**: plugin-based test runners (*Windows machine*, *Linux VM host*) and the
-> agent loop, where the AI tests its own package while packaging (see [test-runners.md](test-runners.md)).
-> Phase 4 (extras) is open.
+> Status: **phases 1 to 3 implemented** and the first part of phase 4: plugin-based test runners (*Windows
+> machine*, *Linux VM host*), the agent loop where the AI tests its own package while packaging, user-context
+> installs and restarts (see [test-runners.md](test-runners.md)). The rest of phase 4 is open.
 >
 > Change against the first version of this concept: the packager **connects to runners over SSH** instead of
 > workers pulling jobs. Runners are added on the settings page (host, user, generated key, test), which needs no
@@ -162,7 +162,8 @@ Faster starts (later): save a booted VM's memory state once and restore it per r
 | 1. Runner foundation | Plugin registry, settings page with admin key, encrypted secrets, generated SSH keys, host-key pinning, PowerShell harness (SYSTEM, 32-bit, detection, uninstall, ARP/service diff, logs), *Run test* on the result page, report in UI and zip, runner type *Windows machine* with reset via URL or SSH command | **done** |
 | 2. Linux VM host | Runner type for Debian/Ubuntu + QEMU/KVM: setup script, `ip-vmhost` helper (forced SSH command), Packer images (`win11-bare`, `win11-runtimes`), qcow2 overlays, package CD, guest agent, isolated network, screenshots, parallel slots, image choice per test | **done** |
 | 3. Agent loop | `test_package` tool, "test while packaging" option (runner and image per job), max. test runs per job (`AGENT_MAX_TESTS`), bare vs runtimes comparison to confirm dependencies, app smoke test with loader errors, verification of the delivered package in README and UI | **done** |
-| 4. Extras | User-context installs, reboots, Windows Sandbox mode (needs a spike), pull-based agent for hosts behind NAT, live console, Hyper-V / Proxmox runner types, end-to-end check in a real Intune test tenant | next |
+| 4a. User context and restarts | Install behavior *User* as the logged-on standard user (scheduled task with the user's token, detection as the user, per-user ARP), restarts by return code and restart behavior with a resumable harness, installer-initiated restarts detected, standard autologon user in the Packer images, periodic screenshots | **done** |
+| 4b. Extras | Windows Sandbox mode (needs a spike), pull-based agent for hosts behind NAT, live console, Hyper-V / Proxmox runner types, end-to-end check in a real Intune test tenant | next |
 
 ## Open questions
 

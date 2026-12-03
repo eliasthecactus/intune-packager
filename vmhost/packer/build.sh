@@ -72,5 +72,6 @@ ip-vmhost image import "$NAME" "$OUT/disk.qcow2" --move --vars "$OUT/efivars.fd"
   --memory 4096 --cpus 2 --description "$DESC" --replace
 rm -rf "$OUT" "$STAGE"
 echo
-echo "Image $NAME is ready. Local account in it: tester / $PASSWORD (autologon; the VMs are isolated and"
-echo "have no open ports, so it is only needed if you ever boot the image by hand)."
+echo "Image $NAME is ready. Admin account in it: tester / $PASSWORD. The standard user \"user\" logs on"
+echo "automatically. The VMs are isolated and have no open ports, so the password is only needed if you ever"
+echo "boot the image by hand."

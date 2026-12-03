@@ -10,15 +10,22 @@
       status   (admin, over SSH)   state plus progress lines from -Offset
       abort    (admin, over SSH)   stop the task and the install processes
       cleanup  (admin, over SSH)   remove the task, the unpacked content and the run folder
+      user-step (the logged-on user) one part of a user-context test, started by "run" as a task
 
     Fidelity to Intune: commands run as SYSTEM in session 0, started from 32-bit cmd.exe in the
     package folder, so "powershell.exe" is the 32-bit one and System32/HKLM\SOFTWARE are redirected,
     like under the 32-bit IME. %SystemRoot%\Sysnative works as on real devices.
+    Install behavior "user": install, detection and app start run as the logged-on user with a
+    standard (filtered) token in the user's session, like the IME does for user-context apps.
+    Restarts: when the return code or the restart behavior asks for one, the harness restarts
+    Windows and continues after the boot (the task also has a startup trigger); a restart the
+    installer does by itself is noticed the same way.
 #>
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('start', 'run', 'status', 'abort', 'cleanup')][string]$Action,
+    [Parameter(Mandatory = $true)][ValidateSet('start', 'run', 'status', 'abort', 'cleanup', 'user-step')][string]$Action,
     [Parameter(Mandatory = $true)][string]$RunDir,
-    [int]$Offset = 0
+    [int]$Offset = 0,
+    [ValidatePattern('^[a-z0-9-]{0,40}$')][string]$Part = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -32,6 +39,14 @@ $ProgressFile = Join-Path $RunDir 'progress.jsonl'
 $StateFile = Join-Path $RunDir 'state.json'
 $ResultFile = Join-Path $RunDir 'result.json'
 $PidFile = Join-Path $RunDir 'pids.txt'
+$CheckpointFile = Join-Path $RunDir 'checkpoint.json'
+$UserDir = Join-Path $RunDir 'user'     # the only folder the user-context parts may write to
+$WorkDir = $RunDir                       # where detection scripts are written
+$MaxRestarts = 3
+$HarnessVersion = 3
+$script:InUserContext = $false
+$script:UserMode = $false
+$script:User = $null
 $Utf8 = New-Object System.Text.UTF8Encoding $false
 
 function Out-Json($obj) { [Console]::Out.WriteLine((ConvertTo-Json -InputObject $obj -Depth 10 -Compress)) }
@@ -43,6 +58,15 @@ function Get-State {
     return 'unknown'
 }
 function Get-Task { Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue }
+function ConvertTo-Hash($Obj) {
+    # JSON read back from disk is a PSCustomObject; the run adds keys, so turn the top level into a dictionary
+    if ($null -eq $Obj -or $Obj -is [System.Collections.IDictionary]) { return $Obj }
+    $h = [ordered]@{}
+    foreach ($p in $Obj.PSObject.Properties) { $h[$p.Name] = $p.Value }
+    return $h
+}
+function Read-Json([string]$Path) { return ConvertTo-Hash ([IO.File]::ReadAllText($Path, $Utf8) | ConvertFrom-Json) }
+function Get-BootTime { return (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o') }
 function Tail([string]$text, [int]$max = 4000) {
     if (-not $text) { return '' }
     if ($text.Length -le $max) { return $text }
@@ -273,7 +297,9 @@ function Test-RegistryRule($Rule) {
     $hiveName, $sub = $path.Split('\', 2)
     $hive = $hives[$hiveName.ToUpper()]
     if (-not $hive) { return @($false, "unknown hive in $path") }
-    if ($hive -eq 'CurrentUser') { return @($false, 'HKEY_CURRENT_USER is not meaningful in SYSTEM context (user installs are not tested yet)') }
+    if ($hive -eq 'CurrentUser' -and -not $script:InUserContext) {
+        return @($false, 'HKEY_CURRENT_USER is checked as SYSTEM here, like Intune does for apps with install behavior System: such a rule never sees a per-user install. Use HKLM, or install behavior User.')
+    }
     $view = if ($Rule.check_32bit_on_64bit) { 'Registry32' } else { 'Registry64' }
     $key = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, $view).OpenSubKey($sub)
     $name = [string]$Rule.value_name
@@ -301,7 +327,7 @@ function Test-RegistryRule($Rule) {
 }
 
 function Test-ScriptRule($Rule, [int]$Index) {
-    $file = Join-Path $RunDir "detect-$Index.ps1"
+    $file = Join-Path $WorkDir "detect-$Index.ps1"
     [IO.File]::WriteAllText($file, [string]$Rule.script_content, (New-Object System.Text.UTF8Encoding $true))
     $ps = if ($Rule.run_as_32bit) { 'SysWOW64' } else { 'System32' }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -339,24 +365,31 @@ function Test-Detection($Rules) {
 }
 
 # ------------------------------------------------------------------ snapshots
-function Get-ArpEntries {
+function Get-ArpEntries([string]$Sid) {
     $list = @()
+    $keys = @()
     foreach ($view in 'Registry64', 'Registry32') {
-        $key = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view).OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall')
+        $keys += , @($view, [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view).OpenSubKey('SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'))
+    }
+    if ($Sid) {  # per-user installs register in the user's hive
+        $keys += , @('User', [Microsoft.Win32.Registry]::Users.OpenSubKey("$Sid\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"))
+    }
+    foreach ($pair in $keys) {
+        $view, $key = $pair
         if (-not $key) { continue }
         foreach ($name in $key.GetSubKeyNames()) {
             $k = $key.OpenSubKey($name)
             $display = $k.GetValue('DisplayName')
             if (-not $display) { continue }
             $list += , ([ordered]@{ id = "$view|$name"; name = [string]$display; version = [string]$k.GetValue('DisplayVersion');
-                    publisher = [string]$k.GetValue('Publisher'); uninstall = [string]$k.GetValue('UninstallString') })
+                    publisher = [string]$k.GetValue('Publisher'); uninstall = [string]$k.GetValue('UninstallString'); per_user = ($view -eq 'User') })
         }
     }
     return $list
 }
 
-function Get-Snapshot {
-    return @{ arp = @(Get-ArpEntries); services = @(Get-Service | ForEach-Object { $_.Name }) }
+function Get-Snapshot([string]$Sid) {
+    return [ordered]@{ arp = @(Get-ArpEntries $Sid); services = @(Get-Service | ForEach-Object { $_.Name }) }
 }
 
 function Compare-Snapshots($Before, $After) {
@@ -368,11 +401,11 @@ function Compare-Snapshots($Before, $After) {
     }
 }
 
-function Save-Logs([datetime]$Since) {
+function Save-Logs([datetime]$Since, [string[]]$Extra = @()) {
     $dest = Join-Path $RunDir 'logs'
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     $total = 0; $names = @()
-    $sources = @((Join-Path $env:SystemRoot 'Temp'), (Join-Path $env:SystemRoot 'SystemTemp'), $ContentDir)
+    $sources = @((Join-Path $env:SystemRoot 'Temp'), (Join-Path $env:SystemRoot 'SystemTemp'), $ContentDir) + @($Extra | Where-Object { $_ })
     foreach ($src in $sources) {
         if (-not (Test-Path $src)) { continue }
         Get-ChildItem -Path $src -Recurse -File -Include *.log, *.txt -ErrorAction SilentlyContinue |
@@ -391,106 +424,328 @@ function Save-Logs([datetime]$Since) {
     return $names
 }
 
+# ------------------------------------------------------------------ user context
+function Get-LoggedOnUser {
+    # The user of the console session: the IME installs user-context apps for that user
+    $name = $null
+    try { $name = (Get-CimInstance Win32_ComputerSystem).UserName } catch { }
+    if (-not $name) {
+        foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue)) {
+            $o = Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction SilentlyContinue
+            if ($o -and $o.User) { $name = "$($o.Domain)\$($o.User)"; break }
+        }
+    }
+    if (-not $name) { return $null }
+    $sid = (New-Object Security.Principal.NTAccount $name).Translate([Security.Principal.SecurityIdentifier]).Value
+    $admin = $false
+    try { $admin = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop | Where-Object { $_.SID.Value -eq $sid }).Count -gt 0 } catch { }
+    $home_ = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid" -ErrorAction SilentlyContinue).ProfileImagePath
+    return [ordered]@{ name = $name; sid = $sid; admin = $admin; profile = [string]$home_ }
+}
+
+function Wait-LoggedOnUser([int]$Seconds) {
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    while ($true) {
+        $u = Get-LoggedOnUser
+        if ($u) { return $u }
+        if ((Get-Date) -gt $deadline) { return $null }
+        Start-Sleep -Seconds 5
+    }
+}
+
+function Grant-UserAccess($User) {
+    New-Item -ItemType Directory -Force -Path $UserDir | Out-Null
+    $who = "*$($User.sid)"
+    & icacls.exe $RunDir /grant "${who}:(OI)(CI)RX" /T /C /Q | Out-Null
+    & icacls.exe $UserDir /grant "${who}:(OI)(CI)M" /T /C /Q | Out-Null
+    & icacls.exe $ContentDir /grant "${who}:(OI)(CI)RX" /T /C /Q | Out-Null
+}
+
+function Stop-UserParts {
+    foreach ($t in @(Get-ScheduledTask -TaskPath $TaskPath -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like "User-$RunId-*" })) {
+        Stop-ScheduledTask -TaskPath $TaskPath -TaskName $t.TaskName -ErrorAction SilentlyContinue
+    }
+    $userPids = Join-Path $UserDir 'pids.txt'
+    if (Test-Path $userPids) { Stop-Tree ([int](Get-Content $userPids -Raw)) }
+}
+
+function Invoke-UserPart([string]$Name, [int]$Minutes) {
+    # One part of the test as the logged-on user: a task with the user's standard token in the user's session
+    $out = Join-Path $UserDir "$Name.json"
+    Remove-Item $out -ErrorAction SilentlyContinue
+    $task = "User-$RunId-$Name"
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arg = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Action user-step -RunDir `"$RunDir`" -Part $Name"
+    $taskAction = New-ScheduledTaskAction -Execute $ps -Argument $arg -WorkingDirectory $ContentDir
+    $principal = New-ScheduledTaskPrincipal -UserId $script:User.name -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes ($Minutes + 10)) -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    Register-ScheduledTask -TaskPath $TaskPath -TaskName $task -Action $taskAction -Principal $principal -Settings $settings -Force | Out-Null
+    try {
+        Start-ScheduledTask -TaskPath $TaskPath -TaskName $task
+        $started = Get-Date
+        while (-not (Test-Path $out)) {
+            Start-Sleep -Seconds 2
+            if ((Get-Date) -gt $started.AddMinutes($Minutes)) {
+                Stop-UserParts
+                throw "the part '$Name' as $($script:User.name) did not finish within $Minutes minutes"
+            }
+            $t = Get-ScheduledTask -TaskPath $TaskPath -TaskName $task -ErrorAction SilentlyContinue
+            if ($t -and $t.State -ne 'Running' -and ((Get-Date) - $started).TotalSeconds -gt 15) {
+                Start-Sleep -Seconds 3
+                if (Test-Path $out) { break }
+                $info = Get-ScheduledTaskInfo -TaskPath $TaskPath -TaskName $task
+                throw ("the part '$Name' as $($script:User.name) ended without a result (task result 0x{0:X})" -f $info.LastTaskResult)
+            }
+        }
+        $r = Read-Json $out
+        if ($r.Contains('error') -and $r.Count -eq 1) { throw "the part '$Name' as $($script:User.name) failed: $($r.error)" }
+        return $r
+    }
+    finally { Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue }
+}
+
+# Each part runs as SYSTEM, or as the user for install behavior "user"
+function Get-ContextLabel { if ($script:UserMode) { return "as $($script:User.name)" } return 'as SYSTEM' }
+
+function Invoke-Part([string]$Name, [string]$CommandLine, [int]$Minutes) {
+    if ($script:UserMode) { return Invoke-UserPart $Name ($Minutes + 3) }
+    return Invoke-TestCommand $CommandLine $Minutes
+}
+
+function Get-Detection([string]$Label) {
+    if ($script:UserMode) { return Invoke-UserPart "detect-$Label" 10 }
+    return Test-Detection $script:Spec.detection_rules
+}
+
+function Start-Smoke {
+    if (-not $script:UserMode) { return Invoke-SmokeTest $script:Spec.smoke_test }
+    $since = (Get-Date).AddSeconds(-2)
+    $s = Invoke-UserPart 'smoke' 5
+    $s.loader_events = @(Get-LoaderEvents $since)  # the event log is read as SYSTEM
+    $s.ok = (-not $s.problem) -and ($s.loader_events.Count -eq 0)
+    return $s
+}
+
+# ------------------------------------------------------------------ restarts
+function Save-Checkpoint($CP, $R, [string]$Phase) {
+    $CP.phase = $Phase
+    $CP.result = $R
+    Write-Json $CheckpointFile $CP
+}
+
+function Get-RestartReason($Cmd) {
+    # Whether Intune would restart the device after this command: return code plus restart behavior
+    $type = [string]$Cmd.interpreted
+    switch ([string]$script:Spec.device_restart_behavior) {
+        'suppress' { return $null }
+        'force' { if (Test-Ok $type) { return 'restart behavior "Intune will force a mandatory device restart"' } }
+        default { if (@('softReboot', 'hardReboot') -contains $type) { return "exit code $($Cmd.exit_code) = $type" } }
+    }
+    return $null
+}
+
+function Restart-ForTest($CP, $R, [string]$Phase, [string]$Why) {
+    $CP.restarts = [int]$CP.restarts + 1
+    $CP.restart_reason = $Why
+    $CP.boot = Get-BootTime
+    Save-Checkpoint $CP $R $Phase
+    Set-State 'rebooting'
+    Step "Restarting Windows ($Why); the test continues after the boot"
+    & shutdown.exe /r /t 5 /f /d p:4:2 /c 'Intune Packager test' 2>&1 | Out-Null
+}
+
+function Invoke-CommandStep($CP, $R, [string]$Key, [string]$CommandLine, [int]$Minutes) {
+    # Runs the install or the uninstall. Returns $true when Windows restarts (the run continues after the boot).
+    $CP.boot = Get-BootTime
+    Save-Checkpoint $CP $R "${Key}ing"
+    Step "Running the $Key $(Get-ContextLabel) (timeout $Minutes min): $CommandLine"
+    $c = ConvertTo-Hash (Invoke-Part $Key $CommandLine $Minutes)
+    $c.interpreted = Get-CodeType $c.exit_code $script:Spec.return_codes
+    $R[$Key] = $c
+    if ($c.timed_out) {
+        $R.issues += "The $Key did not finish within $Minutes minutes. It probably waits for input (not silent) or a dialog" +
+            $(if ($script:UserMode) { '.' } else { ' in session 0.' })
+    }
+    elseif (-not (Test-Ok $c.interpreted)) { $R.issues += "The $Key ended with exit code $($c.exit_code) ($($c.interpreted))." }
+    Save-Checkpoint $CP $R "$Key-returned"
+    Step "The $Key finished: exit $($c.exit_code) ($($c.interpreted)) after $($c.duration_s) s"
+    Step "Checking detection after the $Key"
+    $R["detection_after_$Key"] = Get-Detection "after-$Key"
+    $why = Get-RestartReason $c
+    if ($why -and [int]$CP.restarts -lt $MaxRestarts) { Restart-ForTest $CP $R "$Key-restart" $why; return $true }
+    if ($why) { $R.notes += "Not restarted after the $Key ($why): the limit of $MaxRestarts restarts per test is reached." }
+    elseif (@('softReboot', 'hardReboot') -contains $c.interpreted) {
+        $R.notes += "The $Key asked for a restart, but with the restart behavior ""No specific action"" Intune does not restart, so the test did not either."
+    }
+    return $false
+}
+
+function Resume-Run($CP, $R) {
+    # The run starts again from a checkpoint: the startup task after a restart. Returns the next phase.
+    $phase = [string]$CP.phase
+    if ((Get-BootTime) -eq [string]$CP.boot) { throw "The test harness stopped unexpectedly (phase $phase)." }
+    $key = $phase -replace '(ing|-returned|-restart)$', ''
+    if (@('install', 'uninstall') -notcontains $key) { throw "Windows restarted at an unexpected point of the test (phase $phase)." }
+    if ($phase -notlike '*-restart') { $CP.restarts = [int]$CP.restarts + 1 }
+    if ([int]$CP.restarts -gt $MaxRestarts + 1) { throw 'Windows keeps restarting, the test was stopped.' }
+    Step "Windows has restarted; continuing the test"
+    Start-Sleep -Seconds 20
+    if ($script:UserMode) {
+        $u = Wait-LoggedOnUser 600
+        if (-not $u) { throw 'No user logged on within 10 minutes after the restart (user-context tests need autologon).' }
+        $script:User = $u
+    }
+    $behavior = [string]$script:Spec.device_restart_behavior
+    $allowed = 'Intune only expects that with the restart behavior "App install may force a device restart"; otherwise suppress the restart (e.g. /norestart, REBOOT=ReallySuppress) and let the return code (3010) ask for it.'
+    if ($phase -like '*ing') {
+        $R[$key] = [ordered]@{ command = [string]$script:Spec."${key}_command"; exit_code = $null; timed_out = $false; duration_s = $null;
+            interpreted = 'restarted'; restarted_by_installer = $true; stdout_tail = ''; stderr_tail = ''; waiting_processes = @() }
+        $R.restarts += "during the $key, by the installer"
+        if ($behavior -eq 'allow') { $R.notes += "The $key restarted Windows by itself, which the restart behavior allows." }
+        else { $R.issues += "The $key restarted Windows by itself before it returned an exit code. $allowed" }
+    }
+    elseif ($phase -like '*-returned') {
+        $c = $R[$key]
+        $R.restarts += "after the $key, by the installer (exit code $($c.exit_code))"
+        if ($c.interpreted -eq 'hardReboot' -or $behavior -eq 'allow') { $R.notes += "The $key restarted Windows itself after returning $($c.exit_code)." }
+        else { $R.issues += "The $key returned $($c.exit_code) ($($c.interpreted)) and then restarted Windows by itself. $allowed" }
+    }
+    else { $R.restarts += "after the $key ($([string]$CP.restart_reason))" }
+    Step 'Checking detection after the restart'
+    $R["detection_after_${key}_restart"] = Get-Detection "after-$key-restart"
+    return "${key}ed"
+}
+
 # ------------------------------------------------------------------ the test
 function Invoke-Run {
-    Set-State 'running'
-    $started = Get-Date
-    $spec = Get-Content (Join-Path $RunDir 'spec.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-    $os = Get-CimInstance Win32_OperatingSystem
-    $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-    $result = [ordered]@{
-        harness_version = 2; started = $started.ToString('o'); computer = $env:COMPUTERNAME
-        os = "$($os.Caption) $($cv.DisplayVersion) (build $($cv.CurrentBuild).$($cv.UBR))"
-        issues = @(); notes = @()
-    }
+    $script:Spec = Get-Content (Join-Path $RunDir 'spec.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $script:UserMode = ([string]$Spec.install_behavior -eq 'user')
     $minutes = 60
-    if ($spec.max_install_minutes) { $minutes = [int]$spec.max_install_minutes }
-
-    Step 'Unpacking the package content'
-    if (Test-Path $ContentDir) { Remove-Item $ContentDir -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $ContentDir | Out-Null
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $RunDir 'package.zip'), $ContentDir)
-
-    $before = Get-Snapshot
-    Step 'Checking detection before the install'
-    $result.detection_before = Test-Detection $spec.detection_rules
-    if ($result.detection_before.detected) {
-        $result.issues += 'The app was already detected before the install: the machine is not clean, results are not reliable.'
+    if ($Spec.max_install_minutes) { $minutes = [int]$Spec.max_install_minutes }
+    if (Test-Path $CheckpointFile) {
+        $CP = Read-Json $CheckpointFile
+        $R = ConvertTo-Hash $CP.result
+        if ($CP.user) { $script:User = ConvertTo-Hash $CP.user }
+        $R.issues = @($R.issues); $R.notes = @($R.notes); $R.restarts = @($R.restarts)
+        Set-State 'running'
+        $phase = Resume-Run $CP $R
     }
-
-    Step "Installing as SYSTEM (timeout $minutes min): $($spec.install_command)"
-    $install = Invoke-TestCommand ([string]$spec.install_command) $minutes
-    $install.interpreted = Get-CodeType $install.exit_code $spec.return_codes
-    $result.install = $install
-    if ($install.timed_out) {
-        $result.issues += "The install did not finish within $minutes minutes. It probably waits for input (not silent) or a dialog in session 0."
-    }
-    elseif (-not (Test-Ok $install.interpreted)) {
-        $result.issues += "The install ended with exit code $($install.exit_code) ($($install.interpreted))."
-    }
-    if (@('softReboot', 'hardReboot') -contains $install.interpreted) {
-        $result.notes += 'The install requested a reboot. Detection was checked without rebooting.'
-    }
-    Step "Install finished: exit $($install.exit_code) ($($install.interpreted)) after $($install.duration_s) s"
-
-    Step 'Checking detection after the install'
-    $result.detection_after_install = Test-Detection $spec.detection_rules
-    if (-not $result.detection_after_install.detected) {
-        $result.issues += 'The detection rules do not detect the app after the install. Intune would report the install as failed.'
-    }
-    if ($spec.smoke_test -and $spec.smoke_test.path -and $result.detection_after_install.detected) {
-        Step "Starting the app as SYSTEM for a few seconds: $($spec.smoke_test.path)"
-        $smoke = Invoke-SmokeTest $spec.smoke_test
-        $result.smoke_test = $smoke
-        if (-not $smoke.ok) {
-            $why = @($smoke.problem) + @($smoke.loader_events) | Where-Object { $_ }
-            $result.issues += 'The app does not start properly: ' + ($why -join ' | ')
+    else {
+        Set-State 'running'
+        $os = Get-CimInstance Win32_OperatingSystem
+        $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+        $R = [ordered]@{
+            harness_version = $HarnessVersion; started = (Get-Date).ToString('o'); computer = $env:COMPUTERNAME
+            os = "$($os.Caption) $($cv.DisplayVersion) (build $($cv.CurrentBuild).$($cv.UBR))"
+            context = $(if ($UserMode) { 'user' } else { 'system' }); issues = @(); notes = @(); restarts = @()
         }
-        elseif (-not $smoke.still_running) {
-            $result.notes += "The app exited by itself after $($smoke.ran_s) s with exit code $($smoke.exit_code) (no loader error)."
-        }
-        Step $(if ($smoke.ok) { "App start: OK ($(if ($smoke.still_running) { 'still running' } else { "exit $($smoke.exit_code)" }) after $($smoke.ran_s) s)" } else { "App start failed: $($smoke.problem)" })
+        $CP = [ordered]@{ phase = 'new'; restarts = 0; boot = Get-BootTime; user = $null; before = $null; restart_reason = $null; result = $null }
+        $phase = 'new'
     }
-    $mid = Get-Snapshot
-    $result.changes_after_install = Compare-Snapshots $before $mid
+    $sid = $null
 
-    if ($spec.uninstall_command) {
-        Step "Uninstalling as SYSTEM: $($spec.uninstall_command)"
-        $uninstall = Invoke-TestCommand ([string]$spec.uninstall_command) $minutes
-        $uninstall.interpreted = Get-CodeType $uninstall.exit_code $spec.return_codes
-        $result.uninstall = $uninstall
-        if ($uninstall.timed_out) { $result.issues += "The uninstall did not finish within $minutes minutes." }
-        elseif (-not (Test-Ok $uninstall.interpreted)) { $result.issues += "The uninstall ended with exit code $($uninstall.exit_code) ($($uninstall.interpreted))." }
-        Step "Uninstall finished: exit $($uninstall.exit_code) ($($uninstall.interpreted)) after $($uninstall.duration_s) s"
-
-        Step 'Checking detection after the uninstall'
-        $result.detection_after_uninstall = Test-Detection $spec.detection_rules
-        if ($result.detection_after_uninstall.detected) {
-            $result.issues += 'The app is still detected after the uninstall. Intune would report the uninstall as failed.'
-        }
-        $after = Get-Snapshot
-        $result.leftovers_after_uninstall = Compare-Snapshots $before $after
-        if ($result.leftovers_after_uninstall.arp_added.Count -gt 0) {
-            $result.notes += 'Programs list still has entries after the uninstall: ' + (($result.leftovers_after_uninstall.arp_added | ForEach-Object { $_.name }) -join ', ')
+    while ($phase -ne 'end') {
+        if ($script:User) { $sid = $script:User.sid }
+        switch ($phase) {
+            'new' {
+                Step 'Unpacking the package content'
+                if (Test-Path $ContentDir) { Remove-Item $ContentDir -Recurse -Force }
+                New-Item -ItemType Directory -Force -Path $ContentDir | Out-Null
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $RunDir 'package.zip'), $ContentDir)
+                if ($UserMode) {
+                    Step 'Looking for the logged-on user (install behavior User)'
+                    $u = Wait-LoggedOnUser 300
+                    if (-not $u) { throw 'No user is logged on. User-context installs need a logged-on user on the test machine (e.g. autologon of a standard user).' }
+                    $script:User = $u; $CP.user = $u; $sid = $u.sid
+                    Grant-UserAccess $u
+                    $R.user = [ordered]@{ name = $u.name; admin = $u.admin }
+                    if ($u.admin) { $R.notes += "The logged-on user $($u.name) is a local administrator. The commands ran without elevation, as for a standard user." }
+                }
+                $CP.before = Get-Snapshot $sid
+                Step "Checking detection before the install $(Get-ContextLabel)"
+                $R.detection_before = Get-Detection 'before'
+                if ($R.detection_before.detected) {
+                    $R.issues += 'The app was already detected before the install: the machine is not clean, results are not reliable.'
+                }
+                $phase = 'install'
+            }
+            'install' {
+                if (Invoke-CommandStep $CP $R 'install' ([string]$Spec.install_command) $minutes) { return }
+                $phase = 'installed'
+            }
+            'installed' {
+                $now = $R.detection_after_install_restart
+                if ($null -eq $now) { $now = $R.detection_after_install }
+                $detected = [bool]($now -and $now.detected)
+                if (-not $detected) {
+                    $R.issues += 'The detection rules do not detect the app after the install' +
+                        $(if ($R.detection_after_install_restart) { ' and the restart' }) + '. Intune would report the install as failed.'
+                }
+                elseif ($R.detection_after_install -and -not $R.detection_after_install.detected) {
+                    $R.notes += 'The app was detected only after the restart. Intune checks detection right after the install, so it can report the install as failed until it checks again after the restart.'
+                }
+                if ($Spec.smoke_test -and $Spec.smoke_test.path -and $detected) {
+                    Step "Starting the app $(Get-ContextLabel) for a few seconds: $($Spec.smoke_test.path)"
+                    $smoke = Start-Smoke
+                    $R.smoke_test = $smoke
+                    if (-not $smoke.ok) {
+                        $why = @($smoke.problem) + @($smoke.loader_events) | Where-Object { $_ }
+                        $R.issues += 'The app does not start properly: ' + ($why -join ' | ')
+                    }
+                    elseif (-not $smoke.still_running) {
+                        $R.notes += "The app exited by itself after $($smoke.ran_s) s with exit code $($smoke.exit_code) (no loader error)."
+                    }
+                    Step $(if ($smoke.ok) { "App start: OK ($(if ($smoke.still_running) { 'still running' } else { "exit $($smoke.exit_code)" }) after $($smoke.ran_s) s)" } else { "App start failed: $($smoke.problem)" })
+                }
+                $R.changes_after_install = Compare-Snapshots $CP.before (Get-Snapshot $sid)
+                if ($Spec.uninstall_command) { $phase = 'uninstall' }
+                else { $R.notes += 'No uninstall command, uninstall not tested.'; $phase = 'finish' }
+            }
+            'uninstall' {
+                if (Invoke-CommandStep $CP $R 'uninstall' ([string]$Spec.uninstall_command) $minutes) { return }
+                $phase = 'uninstalled'
+            }
+            'uninstalled' {
+                $now = $R.detection_after_uninstall_restart
+                if ($null -eq $now) { $now = $R.detection_after_uninstall }
+                if ($now -and $now.detected) {
+                    $R.issues += 'The app is still detected after the uninstall' +
+                        $(if ($R.detection_after_uninstall_restart) { ' and the restart' }) + '. Intune would report the uninstall as failed.'
+                }
+                elseif ($R.detection_after_uninstall -and $R.detection_after_uninstall.detected) {
+                    $R.notes += 'The app was gone only after the restart. Intune checks detection right after the uninstall, so it can report the uninstall as failed until it checks again.'
+                }
+                $R.leftovers_after_uninstall = Compare-Snapshots $CP.before (Get-Snapshot $sid)
+                if (@($R.leftovers_after_uninstall.arp_added).Count -gt 0) {
+                    $R.notes += 'Programs list still has entries after the uninstall: ' + ((@($R.leftovers_after_uninstall.arp_added) | ForEach-Object { $_.name }) -join ', ')
+                }
+                $phase = 'finish'
+            }
+            'finish' {
+                Step 'Collecting logs'
+                $extra = @()
+                if ($script:User -and $script:User.profile) { $extra += Join-Path $script:User.profile 'AppData\Local\Temp' }
+                $R.logs = @(Save-Logs ([datetime]$R.started) $extra)
+                $R.passed = (@($R.issues).Count -eq 0)
+                $R.finished = (Get-Date).ToString('o')
+                Write-Json $ResultFile $R
+                Remove-Item $CheckpointFile -ErrorAction SilentlyContinue
+                Step $(if ($R.passed) { 'Test passed' } else { "Test found $(@($R.issues).Count) problem(s)" })
+                Set-State 'done'
+                $phase = 'end'
+            }
+            default { throw "unknown phase $phase" }
         }
     }
-    else { $result.notes += 'No uninstall command, uninstall not tested.' }
-
-    Step 'Collecting logs'
-    $result.logs = @(Save-Logs $started)
-    $result.passed = ($result.issues.Count -eq 0)
-    $result.finished = (Get-Date).ToString('o')
-    Write-Json $ResultFile $result
-    Step $(if ($result.passed) { 'Test passed' } else { "Test found $($result.issues.Count) problem(s)" })
-    Set-State 'done'
 }
 
 # ------------------------------------------------------------------ actions
 switch ($Action) {
     'start' {
         foreach ($f in 'spec.json', 'package.zip') { if (-not (Test-Path (Join-Path $RunDir $f))) { throw "$f is missing in $RunDir" } }
-        Remove-Item $ProgressFile, $StateFile, $ResultFile -ErrorAction SilentlyContinue
+        Remove-Item $ProgressFile, $StateFile, $ResultFile, $CheckpointFile -ErrorAction SilentlyContinue
         Set-State 'starting'
         if (Get-Task) { Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false }
         $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -499,18 +754,44 @@ switch ($Action) {
         $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Hours 6) -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
-        Register-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Action $taskAction -Principal $principal -Settings $settings -Force | Out-Null
+        # The startup trigger continues the test after a restart (see Resume-Run)
+        $trigger = New-ScheduledTaskTrigger -AtStartup
+        Register-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Action $taskAction -Principal $principal -Settings $settings `
+            -Trigger $trigger -Force | Out-Null
         Start-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName
         Out-Json ([ordered]@{ started = $true; task = "$TaskPath$TaskName" })
     }
     'run' {
+        if (@('done', 'failed', 'aborted') -contains (Get-State)) { return }  # startup trigger after the test ended
         try { Invoke-Run }
         catch {
             $msg = "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))"
             Step "Test harness error: $msg"
-            Write-Json $ResultFile ([ordered]@{ harness_version = 2; passed = $false; error = $msg; issues = @("Test harness error: $msg") })
+            Write-Json $ResultFile ([ordered]@{ harness_version = $HarnessVersion; passed = $false; error = $msg; issues = @("Test harness error: $msg") })
             Set-State 'failed'
         }
+    }
+    'user-step' {
+        # Runs as the logged-on user; may only write to the user folder
+        $script:InUserContext = $true
+        $WorkDir = $UserDir
+        $PidFile = Join-Path $UserDir 'pids.txt'
+        $out = Join-Path $UserDir "$Part.json"
+        try {
+            $spec = Get-Content (Join-Path $RunDir 'spec.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            $minutes = 60
+            if ($spec.max_install_minutes) { $minutes = [int]$spec.max_install_minutes }
+            switch -Regex ($Part) {
+                '^install$' { $r = Invoke-TestCommand ([string]$spec.install_command) $minutes }
+                '^uninstall$' { $r = Invoke-TestCommand ([string]$spec.uninstall_command) $minutes }
+                '^detect-' { $r = Test-Detection $spec.detection_rules }
+                '^smoke$' { $r = Invoke-SmokeTest $spec.smoke_test }
+                default { throw "unknown part '$Part'" }
+            }
+        }
+        catch { $r = [ordered]@{ error = "$($_.Exception.Message) (line $($_.InvocationInfo.ScriptLineNumber))" } }
+        Write-Json "$out.tmp" $r
+        Move-Item -LiteralPath "$out.tmp" -Destination $out -Force
     }
     'status' {
         $state = Get-State
@@ -518,15 +799,22 @@ switch ($Action) {
         if (Test-Path $ProgressFile) { $lines = @([IO.File]::ReadAllLines($ProgressFile, $Utf8)) }
         $new = @()
         if ($Offset -lt $lines.Count) { $new = @($lines[$Offset..($lines.Count - 1)]) }
-        if (@('running', 'starting') -contains $state) {
-            $task = Get-Task
-            if ($task -and $task.State -ne 'Running' -and $state -eq 'running' -and -not (Test-Path $ResultFile)) {
-                $state = 'failed'; $new += 'The test task stopped without a result.'
+        $task = Get-Task
+        $up = ((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalMinutes
+        if ($state -eq 'running' -and $task -and $task.State -ne 'Running' -and -not (Test-Path $ResultFile) -and $up -gt 5) {
+            # (right after a boot the startup task may not have started yet)
+            $state = 'failed'; $new += 'The test task stopped without a result.'
+        }
+        elseif ($state -eq 'rebooting' -and (Test-Path $CheckpointFile)) {
+            $cp = Read-Json $CheckpointFile
+            if ((Get-BootTime) -ne [string]$cp.boot -and $up -gt 10 -and $task -and $task.State -ne 'Running') {
+                $state = 'failed'; $new += 'The test did not continue after the restart.'
             }
         }
         Out-Json ([ordered]@{ state = $state; progress = $new; next = $lines.Count })
     }
     'abort' {
+        Stop-UserParts
         if (Get-Task) { Stop-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue }
         if (Test-Path $PidFile) { Stop-Tree ([int](Get-Content $PidFile -Raw)) }
         Step 'Test aborted'
@@ -534,7 +822,10 @@ switch ($Action) {
         Out-Json ([ordered]@{ aborted = $true })
     }
     'cleanup' {
-        if (Get-Task) { Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -Confirm:$false }
+        Stop-UserParts
+        foreach ($t in @(Get-ScheduledTask -TaskPath $TaskPath -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like "*-$RunId*" })) {
+            Unregister-ScheduledTask -TaskPath $TaskPath -TaskName $t.TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        }
         if (Test-Path $ContentDir) { Remove-Item $ContentDir -Recurse -Force -ErrorAction SilentlyContinue }
         Remove-Item $RunDir -Recurse -Force -ErrorAction SilentlyContinue
         Out-Json ([ordered]@{ cleaned = $true })

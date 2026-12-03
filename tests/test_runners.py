@@ -215,9 +215,29 @@ def test_testability_and_spec(tmp_path: Path):
     job = _job(tmp_path)
     assert check_testable(job) is None
     job.ui["result"]["install_behavior"] = "user"
-    assert "User" in check_testable(job)
+    assert check_testable(job) is None  # user-context installs run as the logged-on user
     spec = build_spec({"install_command": "x", "detection_rules": [{"type": "msi"}]})
     assert spec["max_install_minutes"] == 60 and spec["return_codes"][2] == {"code": 3010, "type": "softReboot"}
+    assert spec["install_behavior"] == "system" and spec["device_restart_behavior"] == "basedOnReturnCode"
+    spec = build_spec({"install_behavior": "user", "device_restart_behavior": "force"})
+    assert spec["install_behavior"] == "user" and spec["device_restart_behavior"] == "force"
+
+
+def test_report_with_user_context_and_restart():
+    from app.testing import TestRun
+    det = lambda d: {"detected": d, "rules": [{"index": 1, "detail": "x"}]}  # noqa: E731
+    run = TestRun(id="x", job_id="j", runner_id="r", runner_name="kvm01", runner_type="vmhost", number=1, status="passed",
+                  result={"passed": True, "context": "user", "user": {"name": "PC\\user", "admin": False},
+                          "install": {"command": "setup.exe", "exit_code": 3010, "interpreted": "softReboot", "duration_s": 5},
+                          "detection_before": det(False), "detection_after_install": det(False),
+                          "detection_after_install_restart": det(True), "restarts": ["after the install (exit code 3010 = softReboot)"],
+                          "screenshots": ["screenshot-01.png"]})
+    md = render_report(run)
+    assert "ran as PC\\user" in md and "Detection after the restart | ✅ detected" in md
+    assert "## Restarts" in md and "Windows restarted after the install (exit code 3010" in md
+    assert "dialogs are visible" in md and "without elevation" in md
+    run.result["install"] = {"command": "setup.exe", "exit_code": None, "interpreted": "restarted", "restarted_by_installer": True}
+    assert "restarted Windows before returning" in render_report(run)
 
 
 def test_report_for_failed_and_error_runs():
