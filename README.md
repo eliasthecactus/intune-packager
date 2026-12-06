@@ -55,8 +55,9 @@ characters and no signature check is enforced (Windows PowerShell 5.1 needs the 
 ## Quick start (Docker)
 
 A prebuilt image for amd64 and arm64 is published to `ghcr.io/eliasthecactus/intune-packager`. Pick one of the
-commands below, fill in your key and open http://localhost:8000. `SHARED_KEY` is optional but recommended as soon
-as anyone else can reach the port. All other settings from [.env.example](.env.example) can be added with more `-e`
+commands below, fill in your key and open https://localhost:8000. The app serves HTTPS with its own self-signed
+certificate (see [HTTPS](#https)), so the browser asks you once to accept it. `SHARED_KEY` is optional but
+recommended as soon as anyone else can reach the port. All other settings from [.env.example](.env.example) can be added with more `-e`
 flags.
 
 **OpenRouter**
@@ -115,7 +116,7 @@ Requires Python 3.12 or newer, `7zz`/`7z`, `msitools` and optionally `innoextrac
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt
 set -a; source .env; set +a
-.venv/bin/uvicorn app.main:app --port 8000
+.venv/bin/python -m app.serve        # https://localhost:8000 (TLS=off for plain http)
 ```
 
 ## AI provider
@@ -152,8 +153,24 @@ If `SHARED_KEY` is set, users must enter the key before they can use the app. Af
 HttpOnly, SameSite=Strict cookie. API clients can send `X-Access-Key: <key>` instead. Failed logins are slowed down
 and limited per IP address. Without `SHARED_KEY` the app is open to everyone who can reach it.
 
-Put the app behind HTTPS (reverse proxy) when it is reachable from other machines. The proxy must allow large
-request bodies, e.g. `client_max_body_size 4g;` in nginx, and long timeouts for uploads.
+## HTTPS
+
+The app always serves HTTPS, also on a plain `docker run`. On the first start it creates a self-signed certificate in
+`DATA_DIR/tls` (`cert.pem`, `key.pem`), valid for 2 years. It checks the certificate every 6 hours and creates a new
+one, again valid for 2 years, 30 days before it expires; the running server switches to it without a restart. The key
+stays the same. Plain `http://` on the port does not work.
+
+- Set `TLS_HOSTNAMES` to the names and IP addresses you open the app with (e.g. `packager.lab.local,192.168.1.50`).
+  They go into the certificate (besides `localhost`), so you can trust it on your machines: import `cert.pem` from the
+  volume into the browser or the system's trust store. Changing `TLS_HOSTNAMES` creates a new certificate.
+- The log shows the certificate's SHA-256 fingerprint on every start, to compare with what the browser shows.
+- Your own certificate: `TLS_CERT_FILE` and `TLS_KEY_FILE` (PEM, mounted into the container). The app loads them
+  again when the files change, e.g. after your ACME client renewed them.
+- Behind a reverse proxy, either let the proxy talk to `https://` upstream (and skip certificate verification for the
+  self-signed one) or set `TLS=off` for plain HTTP between proxy and app. The proxy must allow large request bodies,
+  e.g. `client_max_body_size 4g;` in nginx, and long timeouts for uploads.
+
+Session cookies are marked Secure over HTTPS (`COOKIE_SECURE=auto`).
 
 ## Web research
 
@@ -200,6 +217,10 @@ addresses are blocked (SSRF protection) unless `ALLOW_PRIVATE_URLS=true`.
 | `ADMIN_KEY` | empty | Key for the settings page (test runners). Empty = the access key is enough |
 | `SECRET_KEY` | empty | Encrypts runner secrets. Empty = a key file `DATA_DIR/secret.key` is created |
 | `TEST_MAX_MINUTES` | 180 | Upper limit for one test run |
+| `TLS` | `self-signed` | `self-signed` (own certificate, renewed automatically), `off` (plain HTTP behind a proxy) |
+| `TLS_HOSTNAMES` | empty | Names/IPs for the self-signed certificate besides `localhost`, comma separated |
+| `TLS_CERT_FILE`, `TLS_KEY_FILE` | empty | Your own certificate and key (PEM), reloaded when they change |
+| `HOST`, `PORT` | `0.0.0.0`, `8000` | Listen address of `python -m app.serve` |
 
 Jobs are kept in memory, so a restart forgets running and finished jobs.
 
