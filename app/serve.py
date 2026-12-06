@@ -42,10 +42,21 @@ def health() -> int:
 
 async def main() -> None:
     tls = Tls.from_env(settings.data_dir)
+    context = None
+    if tls:
+        try:
+            context = tls.build_context()
+        except PermissionError as exc:
+            raise SystemExit(
+                f"Cannot write the HTTPS certificate: {exc}. The app runs as uid {os.getuid()}; make the data folder "
+                f"writable for it (e.g. chown -R {os.getuid()}:{os.getgid()} on the host folder mounted at "
+                f"{settings.data_dir}), or set TLS_CERT_FILE/TLS_KEY_FILE or TLS=off.") from None
+        except (OSError, ssl.SSLError) as exc:
+            raise SystemExit(f"Cannot set up HTTPS: {exc}") from None
     config = uvicorn.Config(
         "app.main:app", host=os.environ.get("HOST") or "0.0.0.0", port=_port(),
         proxy_headers=True, forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS") or "*",
-        ssl_context_factory=(lambda _config, _default: tls.build_context()) if tls else None,
+        ssl_context_factory=(lambda _config, _default: context) if context else None,
     )
     server = uvicorn.Server(config)
     renew = asyncio.create_task(tls.keep_fresh()) if tls else None

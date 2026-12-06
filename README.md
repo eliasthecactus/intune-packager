@@ -213,7 +213,8 @@ addresses are blocked (SSRF protection) unless `ALLOW_PRIVATE_URLS=true`.
 | `AGENT_MAX_STEPS` | 60 | AI tool-call rounds per job |
 | `AGENT_MAX_TESTS` | 3 | Test runs the AI may start per job (*Test while packaging*) |
 | `JOB_TTL_HOURS` | 24 | Results are deleted afterwards |
-| `DATA_DIR` | `./data` (`/data` in Docker) | Job storage, runner settings (`packager.db`) |
+| `DATA_DIR` | `./data` (`/data` in Docker) | Job storage, runner settings (`packager.db`), HTTPS certificate (`tls/`) |
+| `PUID`, `PGID` | `10001` | Docker: uid/gid the app runs as. For a bind mount like `./data:/data`, set them to the folder's owner (`id -u`, `id -g` on the host). Files in the data folder with another owner are handed to this user on start. Root (0) is refused |
 | `ADMIN_KEY` | empty | Key for the settings page (test runners). Empty = the access key is enough |
 | `SECRET_KEY` | empty | Encrypts runner secrets. Empty = a key file `DATA_DIR/secret.key` is created |
 | `TEST_MAX_MINUTES` | 180 | Upper limit for one test run |

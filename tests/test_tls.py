@@ -133,3 +133,19 @@ def test_server_starts_with_https_and_healthcheck(tmp_path: Path):
         out = proc.communicate(timeout=10)[0]
     assert "Created a self-signed certificate (no certificate yet)" in out
     assert "Uvicorn running on https://" in out
+
+
+def test_unwritable_data_dir_gives_a_clear_message(tmp_path: Path):
+    data = tmp_path / "data"
+    data.mkdir()
+    data.chmod(0o555)  # like a bind mount owned by root
+    env = {"PATH": "/usr/bin:/bin", "DATA_DIR": str(data), "PORT": "1", "OPENROUTER_API_KEY": "test"}
+    root = Path(__file__).resolve().parent.parent
+    try:
+        res = subprocess.run([sys.executable, "-m", "app.serve"], cwd=root, env=env, capture_output=True, text=True,
+                             timeout=30)
+    finally:
+        data.chmod(0o755)
+    assert res.returncode == 1
+    assert "Cannot write the HTTPS certificate" in res.stderr and "chown -R" in res.stderr
+    assert "Traceback" not in res.stderr
