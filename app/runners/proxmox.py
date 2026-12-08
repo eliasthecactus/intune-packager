@@ -163,7 +163,7 @@ def server_certificate(api_url: str) -> str:
 
 
 def _ps_args(script: str) -> list[str]:
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode()
+    encoded = base64.b64encode((ssh.PS_PREAMBLE + script).encode("utf-16-le")).decode()
     return [GUEST_PS, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded]
 
 
@@ -242,7 +242,7 @@ class Api:
             st = await self.call("GET", f"{self.vm(vmid)}/agent/exec-status", params={"pid": pid}) or {}
             if st.get("exited"):
                 code = st.get("exitcode")
-                return (int(code) if code is not None else -1), str(st.get("out-data") or ""), str(st.get("err-data") or "")
+                return (int(code) if code is not None else -1), str(st.get("out-data") or ""), ssh.readable_stderr(str(st.get("err-data") or ""))
             await asyncio.sleep(0.5)
         raise RunnerError(f"a command in the VM did not finish within {int(timeout)} s")
 
@@ -487,9 +487,13 @@ class ProxmoxRunner(RunnerPlugin):
 
             emit("Copying the package into the VM and starting the test as SYSTEM")
             code, out, err = await api.exec(vmid, _ps_args(BOOTSTRAP.replace("@RUN@", run_id)), 600)
-            started = ssh.last_json(out + "\n" + err) if code == 0 else {}
+            try:
+                started = ssh.last_json(out)
+            except RunnerError:
+                started = {}
             if not started.get("started"):
-                raise RunnerError("could not start the test in the VM: " + (err or out).strip()[-500:])
+                raise RunnerError(f"could not start the test in the VM (exit {code}): "
+                                  + ((err or out).strip()[-500:] or "no output"))
 
             state = await self._poll(api, vmid, spec, harness_args, emit, live)
 

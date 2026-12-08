@@ -151,11 +151,12 @@ class WindowsMachineRunner(RunnerPlugin):
             return CheckResult(False, str(exc))
         async with conn:
             code, out, err = await ssh.run(conn, ssh.powershell(INFO_SCRIPT), timeout=90)
-        if code != 0:
-            return CheckResult(False, f"Connected, but PowerShell failed (exit {code}): {(err or out).strip()[-300:]}")
         try:
             info = ssh.last_json(out)
         except RunnerError as exc:
+            if code != 0:
+                return CheckResult(False, f"Connected, but PowerShell failed (exit {code}): "
+                                          f"{(err or out).strip()[-300:] or 'no output'}")
             return CheckResult(False, f"Connected, but this does not look like Windows: {exc}")
         warnings = []
         if not info.get("is_admin"):
@@ -203,10 +204,17 @@ class WindowsMachineRunner(RunnerPlugin):
                     f'-Action {action} -RunDir "{run_dir}" {extra}').strip()
 
         try:
+            # judged by whether the folder exists afterwards, not by the exit code alone (see ssh.PS_PREAMBLE)
             code, out, err = await ssh.run(conn, ssh.powershell(
-                f"New-Item -ItemType Directory -Force -Path '{run_dir}' | Out-Null"), timeout=60)
-            if code != 0:
-                raise RunnerError(f"cannot create {run_dir}: {(err or out).strip()[-300:]}")
+                f"New-Item -ItemType Directory -Force -Path '{run_dir}' | Out-Null\n"
+                f"[pscustomobject]@{{ok = (Test-Path -LiteralPath '{run_dir}' -PathType Container)}} | ConvertTo-Json -Compress"),
+                timeout=60)
+            try:
+                made = bool(ssh.last_json(out).get("ok"))
+            except RunnerError:
+                made = False
+            if not made:
+                raise RunnerError(f"cannot create {run_dir} (exit {code}): {(err or out).strip()[-400:] or 'no output'}")
             spec_file = out_dir / "spec.json"
             spec_file.write_text(json.dumps(spec, indent=1), encoding="utf-8")
             emit(f"Uploading package ({package_zip.stat().st_size / 1024 / 1024:.1f} MB)")
@@ -215,9 +223,12 @@ class WindowsMachineRunner(RunnerPlugin):
             await ssh.put(conn, package_zip, f"{run_dir}\\package.zip")
 
             code, out, err = await ssh.run(conn, harness_cmd("start"), timeout=120)
-            started = ssh.last_json(out + "\n" + err) if code == 0 else {}
+            try:
+                started = ssh.last_json(out)
+            except RunnerError:
+                started = {}
             if not started.get("started"):
-                raise RunnerError(f"could not start the test: {(err or out).strip()[-400:]}")
+                raise RunnerError(f"could not start the test (exit {code}): {(err or out).strip()[-400:] or 'no output'}")
 
             limit = 60 * (int(spec.get("max_install_minutes") or 60) * 2 + 15 + RESTART_MINUTES * MAX_RESTARTS)
             deadline = time.monotonic() + limit

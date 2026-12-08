@@ -94,12 +94,34 @@ def test_runner_api_requires_admin_and_hides_secrets(client: TestClient):
 
 
 # ------------------------------------------------- fake Windows over SSH
+CLIXML_PROGRESS = ('#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+                   '<Obj S="progress" RefId="0"><TN RefId="0"><T>System.Management.Automation.PSCustomObject</T>'
+                   '<T>System.Object</T></TN><MS><I64 N="SourceId">1</I64><PR N="Record"><AV>Preparing modules for '
+                   'first use.</AV><AI>0</AI><Nil /><PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR>'
+                   '</MS></Obj></Objs>')
+CLIXML_ERROR = ('#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+                '<S S="Error">New-Item : Access to the path &apos;C:\\ProgramData\\IntunePackagerRunner&apos; is '
+                'denied._x000D__x000A_</S><S S="Error">    + FullyQualifiedErrorId : '
+                'NewItemUnauthorizedAccessError_x000D__x000A_</S></Objs>')
+
+
+def test_readable_stderr():
+    assert ssh.readable_stderr("plain error") == "plain error"
+    assert ssh.readable_stderr(CLIXML_PROGRESS) == ""
+    text = ssh.readable_stderr(CLIXML_PROGRESS + "\r\n" + CLIXML_ERROR)
+    assert text == ("New-Item : Access to the path 'C:\\ProgramData\\IntunePackagerRunner' is denied.\n"
+                    "    + FullyQualifiedErrorId : NewItemUnauthorizedAccessError")
+    assert ssh.readable_stderr(CLIXML_ERROR[:150]) == ""  # cut off: no raw XML in messages
+
+
 class FakeWindows:
     """An SSH server that answers like a Windows runner (commands are recognised, not executed)."""
 
-    def __init__(self, root: Path, passed: bool = True):
+    def __init__(self, root: Path, passed: bool = True, noisy: bool = False, deny: bool = False):
         self.root = root
         self.passed = passed
+        self.noisy = noisy  # progress records on stderr and exit code 1, like a PowerShell default shell
+        self.deny = deny  # the run folder cannot be created
         self.commands: list[str] = []
         self.host_key = asyncssh.generate_private_key("ssh-ed25519")
 
@@ -116,7 +138,13 @@ class FakeWindows:
             out = json.dumps({"os": "Microsoft Windows 11 Enterprise", "display_version": "24H2", "build": "26100.2605",
                               "architecture": "AMD64", "is_admin": True, "free_disk_gb": 40, "mdm_enrolled": False})
         elif "New-Item" in script:
-            self.local(re.search(r"-Path '([^']+)'", script).group(1)).mkdir(parents=True, exist_ok=True)
+            assert script.startswith("$ProgressPreference = 'SilentlyContinue'")
+            if self.deny:
+                process.stderr.write(CLIXML_PROGRESS + "\r\n" + CLIXML_ERROR + "\r\n")
+                out = '{"ok":false}'
+            else:
+                self.local(re.search(r"-Path '([^']+)'", script).group(1)).mkdir(parents=True, exist_ok=True)
+                out = '{"ok":true}'
         elif "-Action start" in cmd:
             run_dir = self.local(re.search(r'-RunDir "([^"]+)"', cmd).group(1))
             spec = json.loads((run_dir / "spec.json").read_text())
@@ -133,6 +161,10 @@ class FakeWindows:
         elif "-Action cleanup" in cmd:
             out = '{"cleaned":true}'
         process.stdout.write(out + "\r\n")
+        if self.noisy and ("New-Item" in script or "-Action start" in cmd):
+            process.stderr.write(CLIXML_PROGRESS + "\r\n")
+            process.exit(1)
+            return
         process.exit(0)
 
     async def start(self, client_public_key: str):
@@ -229,6 +261,35 @@ def test_full_test_run_through_manager(tmp_path: Path, monkeypatch):
     names = zipfile.ZipFile(job.zip_path).namelist()
     assert {"Acme/tests/01-fake/report.md", "Acme/tests/01-fake/result.json", "Acme/tests/01-fake/logs.zip"} <= set(names)
     assert "**Passed**" in run.report and not (job.dir / "tests" / f"01-{run.id}" / "package.zip").exists()
+
+
+def _run_on(tmp_path: Path, monkeypatch, **fake_options):
+    async def scenario():
+        priv, pub = ssh.generate_keypair("t")
+        fake = FakeWindows(tmp_path / "win", **fake_options)
+        port = await fake.start(pub)
+        monkeypatch.setattr("app.runners.windows.POLL_SECONDS", 0.05)
+        store = Store(tmp_path / "db.sqlite", load_fernet("k", tmp_path))
+        r = store.create_runner("windows", "fake", _runner(port, priv, pub)["config"], {"private_key": priv}, pub)
+        manager = TestManager(store)
+        run = manager.start(_job(tmp_path), r["id"])
+        while manager._tasks:
+            await asyncio.sleep(0.05)
+        fake.server.close()
+        return run
+    return asyncio.run(scenario())
+
+
+def test_progress_on_stderr_does_not_fail_the_test(tmp_path: Path, monkeypatch):
+    run = _run_on(tmp_path, monkeypatch, noisy=True)
+    assert run.status == "passed", (run.error, run.events)
+
+
+def test_run_folder_error_is_readable(tmp_path: Path, monkeypatch):
+    run = _run_on(tmp_path, monkeypatch, deny=True)
+    message = " ".join([str(run.error)] + [e["msg"] for e in run.events])
+    assert "Access to the path 'C:\\ProgramData\\IntunePackagerRunner' is denied." in message, message
+    assert "CLIXML" not in message and "<Objs" not in message
 
 
 def test_testability_and_spec(tmp_path: Path):
