@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import json
+import re
 import time
 from pathlib import Path
 
@@ -81,9 +83,14 @@ async def wait_for_ssh(ctx: RunnerContext, host: str, port: int, username: str, 
     raise RunnerError(f"{host} did not come back within {timeout // 60} minutes: {last}")
 
 
+# Progress records ("Preparing modules for first use") go to stderr as CLIXML over SSH and can even turn
+# the exit code non-zero when the remote shell is PowerShell: switch them off in every script.
+PS_PREAMBLE = "$ProgressPreference = 'SilentlyContinue'\n"
+
+
 def powershell(script: str) -> str:
     """A command line that runs a PowerShell script through cmd.exe without any quoting problems."""
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode()
+    encoded = base64.b64encode((PS_PREAMBLE + script).encode("utf-16-le")).decode()
     return f"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand {encoded}"
 
 
@@ -94,7 +101,27 @@ async def run(conn: asyncssh.SSHClientConnection, command: str, timeout: int = 1
         raise RunnerError(f"command timed out after {timeout} s") from exc
     except (OSError, asyncssh.Error) as exc:
         raise RunnerError(f"SSH command failed: {exc}") from exc
-    return res.exit_status if res.exit_status is not None else -1, str(res.stdout or ""), str(res.stderr or "")
+    code = res.exit_status if res.exit_status is not None else -1
+    return code, str(res.stdout or ""), readable_stderr(str(res.stderr or ""))
+
+
+_CLIXML_OBJS = re.compile(r"<Objs\b.*?(?:</Objs>|$)", re.S)
+_CLIXML_TEXT = re.compile(r'<S S="(?:Error|Warning|Information|Verbose|Debug)">(.*?)</S>', re.S)
+_CLIXML_CHAR = re.compile(r"_x([0-9A-Fa-f]{4})_")
+
+
+def readable_stderr(text: str) -> str:
+    """Windows PowerShell writes its stderr streams as CLIXML when it is not attached to a console.
+    Keep only the error, warning and information texts; progress records are dropped."""
+    if "#< CLIXML" not in text:
+        return text
+
+    def objs(m: re.Match) -> str:
+        return "".join(_CLIXML_CHAR.sub(lambda c: chr(int(c.group(1), 16)), html.unescape(t))
+                       for t in _CLIXML_TEXT.findall(m.group(0)))
+
+    text = _CLIXML_OBJS.sub(objs, text.replace("#< CLIXML", ""))
+    return "\n".join(line.rstrip() for line in text.splitlines() if line.strip())
 
 
 def last_json(text: str) -> dict:
