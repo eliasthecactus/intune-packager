@@ -32,4 +32,7 @@ mkdir -p "$DATA"
 if ! find "$DATA" -xdev \( ! -user "$UID_" -o ! -group "$GID_" \) -exec chown "$UID_:$GID_" {} + 2>/dev/null; then
   echo "Warning: could not give $DATA to uid $UID_ / gid $GID_; the app may not be able to write there (set PUID/PGID to the folder's owner)" >&2
 fi
+# the environment still says root: point HOME and USER at the app user (libraries look for files in ~)
+HOME=$(getent passwd "$APP_USER" | cut -d: -f6)
+export HOME USER="$APP_USER" LOGNAME="$APP_USER"
 exec setpriv --reuid="$UID_" --regid="$GID_" --init-groups "$@"

@@ -44,9 +44,11 @@ async def connect(ctx: RunnerContext, host: str, port: int, username: str, pin_n
     known_hosts = ([asyncssh.import_public_key(pinned)], [], []) if pinned else None
     try:
         conn = await asyncssh.connect(
-            host, port=port, username=username, client_keys=keys or None, password=password or None,
+            host, port=port, username=username, client_keys=keys, password=password or None,
             known_hosts=known_hosts, connect_timeout=CONNECT_TIMEOUT, keepalive_interval=30,
             preferred_auth=("publickey", "password") if password else ("publickey",),
+            # only the runner's own key and pinned host key: nothing from ~/.ssh (keys, config, agent, X.509)
+            config=[], agent_path=None, x509_trusted_certs=None, x509_trusted_cert_paths=[],
         )
     except asyncssh.HostKeyNotVerifiable as exc:
         raise RunnerError(

@@ -171,6 +171,26 @@ def test_windows_runner_check_and_host_key_pinning(tmp_path: Path):
     asyncio.run(scenario())
 
 
+
+def test_ssh_ignores_an_unreadable_home(tmp_path: Path, monkeypatch):
+    """In Docker the app runs as a user whose HOME may point to /root: ~/.ssh must not be read at all."""
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh").chmod(0o000)
+    monkeypatch.setenv("HOME", str(home))
+    try:
+        async def scenario():
+            priv, pub = ssh.generate_keypair("t")
+            fake = FakeWindows(tmp_path / "win")
+            port = await fake.start(pub)
+            res = await WindowsMachineRunner().check(RunnerContext(_runner(port, priv, pub), lambda k: None))
+            fake.server.close()
+            return res
+        res = asyncio.run(scenario())
+    finally:
+        (home / ".ssh").chmod(0o755)
+    assert res.online, res.message
+
 def _job(tmp_path: Path) -> SimpleNamespace:
     jdir = tmp_path / "job"
     (jdir / "source").mkdir(parents=True)
